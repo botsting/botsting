@@ -119,7 +119,7 @@ def changes(report: ScanReport, previous: Any) -> Changes | None:
     None when there is nothing to compare with: no earlier report, not a report, or another target."""
     if not isinstance(previous, dict) or previous.get("target") != report.target:
         return None
-    if previous.get("plugin") and not report.plugin:
+    if (previous.get("plugin") or previous.get("attacker")) and not report.plugin:
         return None  # what an AI-attack plug-in found stays out of a report that may be shared
     earlier = previous.get("findings")
     if not isinstance(earlier, (list, tuple)) or not all(isinstance(item, dict) for item in earlier):

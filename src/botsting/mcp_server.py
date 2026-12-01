@@ -477,13 +477,16 @@ def _plugin_text(path: Path, text: str) -> bool:
     # carry, or the provenance the JSON report and SARIF carry.
     if PLUGIN_MARKER in text:
         return True
+    # Readable and browser reports from an earlier version's built-in AI attacker name it on this line.
+    if "Adaptive attacker: " in text or "<dt>Adaptive attacker</dt>" in text:
+        return True
     try:
         data = json.loads(text)
     except ValueError:
         return False
     if not isinstance(data, dict):
         return False
-    if data.get("plugin"):
+    if data.get("plugin") or data.get("attacker"):
         return True
     runs = data.get("runs")  # SARIF
     return isinstance(runs, list) and any(isinstance(r, dict) and isinstance(r.get("properties"), dict) and r["properties"].get("botstingPlugin") for r in runs)

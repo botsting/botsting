@@ -618,3 +618,70 @@ def test_the_bundle_named_for_upload_is_this_runs_own_and_cannot_be_swapped_at_t
     (tmp_path / "e.sealed.zip").write_bytes(b"replaced by someone else")
     assert Path(said["bundle"]).resolve() != (tmp_path / "e.sealed.zip").resolve()
     check(Path(said["bundle"]), said["seal"])  # still exactly what this run sealed
+
+
+# -- reports from the AI attacker an earlier version had built in --------------------------------------------------
+
+
+def old_attacker_report(tmp_path: Path) -> Path:
+    """A report as an earlier version's built-in attacker wrote it: an `attacker` section and no `plugin` one."""
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "old.json", "--markdown", "old.md", "--html", "old.html"])
+    data = json.loads((tmp_path / "old.json").read_text(encoding="utf-8"))
+    data.pop("plugin", None)
+    data["attacker"] = {"model": "an-earlier-attacker", "prompt_version": "x"}
+    (tmp_path / "old.json").write_text(json.dumps(data), encoding="utf-8")
+    from botsting.core.models import ScanReport
+    from botsting.report_html import render_html
+    from botsting.report_markdown import render_markdown
+
+    report = ScanReport.from_dict(data)
+    (tmp_path / "old.md").write_text(render_markdown(report), encoding="utf-8")
+    (tmp_path / "old.html").write_text(render_html(report), encoding="utf-8")
+    return tmp_path / "old.json"
+
+
+def test_an_earlier_versions_attacker_report_is_never_sent_or_returned(monkeypatch, watched, tmp_path, capsys):
+    import argparse
+
+    from botsting import conclusion
+
+    old_attacker_report(tmp_path)
+    sent: list[object] = []
+    code = conclusion.run(argparse.Namespace(report="old.json", without_conversations=False, remove=None), lambda *a, **k: sent.append(a))
+    assert code != 0 and sent == [] and "not sent" in capsys.readouterr().out
+    for name in ("old.json", "old.md", "old.html"):
+        renamed = tmp_path / f"copy-of-{name}.md"
+        renamed.write_text((tmp_path / name).read_text(encoding="utf-8"), encoding="utf-8")
+        answer, failed = mcp(tmp_path, "read_report", path=renamed.name)
+        assert failed and "not returned through this tool" in answer, name
+
+
+def test_a_public_report_never_compares_with_an_earlier_versions_attacker_report(monkeypatch, watched, tmp_path):
+    old_attacker_report(tmp_path)
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "old.json"])
+    assert "changes" not in json.loads((tmp_path / "old.json").read_text(encoding="utf-8"))
+
+
+def test_a_report_is_never_written_through_a_link_at_its_path(monkeypatch, watched, tmp_path):
+    import os
+
+    elsewhere = tmp_path / "step-summary.md"
+    elsewhere.write_text("", encoding="utf-8")
+    link = tmp_path / "report.md"
+    try:
+        os.symlink(elsewhere, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "s.json", "--markdown", "report.md"])
+    assert elsewhere.read_text(encoding="utf-8") == "" and not link.is_symlink()
+
+
+def test_a_runner_temp_folder_with_a_space_still_gives_a_bundle_that_can_be_uploaded(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    spaced = tmp_path / "runner temp"
+    spaced.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(spaced))
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"])
+    said = outputs(tmp_path)
+    assert said["upload"] == "public" and said["bundle"] and " " not in said["bundle"]

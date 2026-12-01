@@ -16,8 +16,16 @@ from botsting.core.models import ScanReport
 
 
 def write_file(path: Path, text: str) -> None:
+    """Write a report file. Never through a link: one found at the path is removed first, and on systems that have it
+    the file is opened so that a link put there in the meantime makes the write fail instead of following it."""
+    import os
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    if path.is_symlink():
+        path.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o644), "w", encoding="utf-8") as file:
+        file.write(text)
 
 
 def earlier_report(out: Path) -> object:

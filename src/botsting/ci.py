@@ -107,7 +107,9 @@ def _seal_texts(texts: dict[str, str], name: str) -> tuple[str, Path]:
     bundle in that folder. Returns the seal and the bundle's path, which no other run can have."""
     from botsting.reporting import write_file
 
-    private = Path(tempfile.mkdtemp(prefix="botsting-ci-", dir=os.environ.get("RUNNER_TEMP") or None))
+    bases = [os.environ.get("RUNNER_TEMP"), tempfile.gettempdir(), os.getcwd()]
+    base = next((b for b in bases if b and _PLAIN_PATH.fullmatch(str(Path(b) / f"{name}.sealed.zip").replace(os.sep, "/"))), None)
+    private = Path(tempfile.mkdtemp(prefix="botsting-ci-", dir=base))
     run = private / "run"
     for file_name, text in texts.items():
         write_file(run / file_name, text)
