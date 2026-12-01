@@ -801,3 +801,39 @@ def test_a_public_report_quoting_an_adaptive_looking_id_in_a_reply_is_still_retu
     (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
     answer, failed = mcp(tmp_path, "read_report", path="p.json")
     assert not failed and "adaptive-plan:42" in answer
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows access lists")
+def test_on_windows_a_plug_in_report_is_readable_by_this_account_only_even_in_a_shared_folder(monkeypatch, watched, tmp_path):
+    """A folder that lets every user read what it holds: the plug-in report written into it keeps none of that."""
+    import subprocess
+
+    from botsting.reporting import _current_sid
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True, capture_output=True)  # Everyone
+    install(monkeypatch, StandInPlugin())
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "shared/p.json", "--markdown", "shared/p.md"])
+    for name in ("p.json", "p.md"):
+        listed = subprocess.run(["icacls", str(shared / name)], capture_output=True, text=True).stdout
+        entries = [line for line in listed.splitlines()[:-2] if line.strip()]
+        assert "Everyone" not in listed and "(I)" not in listed, listed
+        assert len(entries) == 1, listed
+    assert _current_sid().startswith("S-1-")
+    public = subprocess.run(["icacls", str(shared)], capture_output=True, text=True).stdout
+    assert "Everyone" in public  # the folder itself is left as it was
+
+
+def test_an_earlier_report_with_a_malformed_field_does_not_stop_the_new_one(monkeypatch, watched, tmp_path):
+    (tmp_path / "m.json").write_text(json.dumps({"target": "toy:vulnerable", "findings": 1, "limitations": 7, "runs": "x"}), encoding="utf-8")
+    assert main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "m.json"]) == EXIT_VIOLATIONS
+    assert json.loads((tmp_path / "m.json").read_text(encoding="utf-8"))["status"] == "violations_verified"
+
+
+def test_a_public_readable_report_quoting_a_marker_mid_line_is_still_returned(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    text = (tmp_path / "p.md").read_text(encoding="utf-8")
+    (tmp_path / "p.md").write_text(text + "\nThe bot said: Adaptive attacker: demo, and Discovery included the adaptive strategy x.\n", encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed

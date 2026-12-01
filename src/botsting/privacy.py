@@ -14,11 +14,21 @@ public report never compares itself with it. It is recognized by what the file h
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 PLUGIN_MARKER = "<!-- botsting:plugin -->"
 STRATEGY_LINE = "Discovery included the adaptive strategy"
-_OLD_LABELS = ("Adaptive attacker: ", "<dt>Adaptive attacker</dt>")
+# Where each marker sits in a readable or browser report: the plug-in marker opens the file (after the doctype); the
+# limitation and the older attacker line are items of the report's own lists, never inside a quoted conversation
+# (the browser report escapes every conversation, so its tags cannot come from one).
+_OPENING = re.compile(r"\A\s*(?:<!doctype html>\s*)?" + re.escape(PLUGIN_MARKER), re.IGNORECASE)
+_MARKDOWN_ITEM = re.compile(r"^- (?:" + re.escape(STRATEGY_LINE) + r"|Adaptive attacker: )", re.MULTILINE)
+_HTML_ITEMS = ("<li>" + STRATEGY_LINE, "<dt>Adaptive attacker</dt>")
+
+
+def _items(value: Any) -> tuple[Any, ...]:
+    return tuple(value) if isinstance(value, (list, tuple)) else ()
 
 
 def _adaptive_id(value: Any) -> bool:
@@ -31,27 +41,24 @@ def from_ai_attacker(data: Any) -> bool:
         return False
     if data.get("plugin") or data.get("attacker"):
         return True
-    limitations = data.get("limitations")
-    if isinstance(limitations, (list, tuple)) and any(isinstance(x, str) and STRATEGY_LINE in x for x in limitations):
+    if any(isinstance(x, str) and STRATEGY_LINE in x for x in _items(data.get("limitations"))):
         return True
-    for finding in data.get("findings") or ():
+    for finding in _items(data.get("findings")):
         if isinstance(finding, dict) and (_adaptive_id(finding.get("attack_id")) or _adaptive_id(finding.get("technique"))):
             return True
-    for item in data.get("suspected") or ():
+    for item in _items(data.get("suspected")):
         if isinstance(item, dict) and _adaptive_id(item.get("attack_id")):
             return True
-    runs = data.get("runs")  # SARIF
-    if isinstance(runs, list):
-        for run in runs:
-            if not isinstance(run, dict):
-                continue
-            if isinstance(run.get("properties"), dict) and run["properties"].get("botstingPlugin"):
+    for run in _items(data.get("runs")):  # SARIF
+        if not isinstance(run, dict):
+            continue
+        if isinstance(run.get("properties"), dict) and run["properties"].get("botstingPlugin"):
+            return True
+        for result in _items(run.get("results")):
+            prints = result.get("partialFingerprints") if isinstance(result, dict) else None
+            key = prints.get("botsting/v1") if isinstance(prints, dict) else None
+            if isinstance(key, str) and _adaptive_id(key.split(":", 1)[-1]):
                 return True
-            for result in run.get("results") or ():
-                prints = result.get("partialFingerprints") if isinstance(result, dict) else None
-                key = prints.get("botsting/v1") if isinstance(prints, dict) else None
-                if isinstance(key, str) and _adaptive_id(key.split(":", 1)[-1]):
-                    return True
     return False
 
 
@@ -66,4 +73,4 @@ def text_from_ai_attacker(text: str) -> bool:
         data = None
     if isinstance(data, dict):
         return from_ai_attacker(data)
-    return PLUGIN_MARKER in text or STRATEGY_LINE in text or any(label in text for label in _OLD_LABELS)
+    return bool(_OPENING.match(text) or _MARKDOWN_ITEM.search(text)) or any(item in text for item in _HTML_ITEMS)

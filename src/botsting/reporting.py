@@ -30,6 +30,37 @@ def _mode_for(path: Path, private: bool) -> int:
     return stat.S_IMODE(found.st_mode) if stat.S_ISREG(found.st_mode) else 0o600
 
 
+_SID: list[str] = []
+
+
+def _current_sid() -> str:
+    import subprocess
+
+    if not _SID:
+        done = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=30)
+        sid = done.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
+        if done.returncode != 0 or not sid.startswith("S-1-"):
+            raise OSError("could not read this account's security identifier")
+        _SID.append(sid)
+    return _SID[0]
+
+
+def owner_only(path: Path, folder: bool = False) -> None:
+    """Make a file or folder readable by this account only. On POSIX the mode bits do that (set when it is created).
+    On Windows they do not: a new file inherits its folder's access list, so here inheritance is removed and the one
+    entry left is full control for the current account (inherited by what a folder holds). Raises OSError if that
+    cannot be done, so nothing private is written into a file others could read."""
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        return
+    grant = f"*{_current_sid()}:(OI)(CI)F" if folder else f"*{_current_sid()}:F"
+    done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", grant], capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        raise OSError(f"could not make {path.name} readable by this account only")
+
+
 def replace_file(path: Path, data: str | bytes, private: bool = False) -> None:
     """Put `data` at `path` without ever writing through what is there now: a link of any kind (symbolic or hard) or
     another file. The data goes into a new file beside it, created with the permissions above, which then takes the
@@ -42,6 +73,12 @@ def replace_file(path: Path, data: str | bytes, private: bool = False) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         handle = os.open(fresh, flags, _mode_for(path, private))
+        if private:
+            try:
+                owner_only(fresh)  # before a single private byte goes in
+            except OSError:
+                os.close(handle)
+                raise
         if isinstance(data, bytes):
             with os.fdopen(handle, "wb") as file:
                 file.write(data)
