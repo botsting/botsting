@@ -357,7 +357,7 @@ def test_a_second_dir_in_the_extra_options_is_the_one_named_for_upload(monkeypat
     (tmp_path / "old" / "report.md").write_text(MARKER, encoding="utf-8")
     assert main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "old", "--dir", "current"]) == EXIT_VIOLATIONS
     said = outputs(tmp_path)
-    assert said["upload"] == "public" and Path(said["bundle"]).name == "current.sealed.zip" and "report_dir" not in said
+    assert said["upload"] == "public" and Path(said["bundle"]).name == "evidence.sealed.zip" and "report_dir" not in said
     assert (tmp_path / "current.sealed.zip").exists() and not (tmp_path / "old.sealed.zip").exists()
 
 
@@ -401,20 +401,21 @@ def test_only_the_reports_this_run_wrote_are_ever_sealed(monkeypatch, watched, t
     assert said["upload"] == "public"
 
 
-def test_a_folder_name_an_upload_step_would_read_as_a_pattern_is_not_named(monkeypatch, watched, tmp_path):
+def test_a_folder_name_an_upload_step_would_read_as_a_pattern_never_reaches_the_upload(monkeypatch, watched, tmp_path):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
     (tmp_path / "run1").mkdir()
     (tmp_path / "run1" / "report.md").write_text(MARKER, encoding="utf-8")  # what `run[1]` would also match
     main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "run[1]"])
     said = outputs(tmp_path)
-    assert said["seal"] and said["upload"] == "" and said["bundle"] == ""
+    # The bundle has a fixed name in this run's own folder, so the folder name given never reaches the upload step.
+    assert said["upload"] == "public" and "[" not in said["bundle"] and "run" not in Path(said["bundle"]).name
 
 
 def test_a_bundle_path_the_outputs_file_could_misread_is_not_written(monkeypatch, watched, tmp_path):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
     main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "two words"])
     said = outputs(tmp_path)
-    assert said["seal"] and said["bundle"] == "" and said["upload"] == ""
+    assert said["seal"] and " " not in said["bundle"]
     assert len((tmp_path / "out.txt").read_text(encoding="utf-8").splitlines()) == 5
 
 
@@ -618,3 +619,363 @@ def test_the_bundle_named_for_upload_is_this_runs_own_and_cannot_be_swapped_at_t
     (tmp_path / "e.sealed.zip").write_bytes(b"replaced by someone else")
     assert Path(said["bundle"]).resolve() != (tmp_path / "e.sealed.zip").resolve()
     check(Path(said["bundle"]), said["seal"])  # still exactly what this run sealed
+
+
+# -- reports from the AI attacker an earlier version had built in --------------------------------------------------
+
+
+def old_attacker_report(tmp_path: Path) -> Path:
+    """A report as an earlier version's built-in attacker wrote it: an `attacker` section and no `plugin` one."""
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "old.json", "--markdown", "old.md", "--html", "old.html"])
+    data = json.loads((tmp_path / "old.json").read_text(encoding="utf-8"))
+    data.pop("plugin", None)
+    data["attacker"] = {"model": "an-earlier-attacker", "prompt_version": "x"}
+    (tmp_path / "old.json").write_text(json.dumps(data), encoding="utf-8")
+    from botsting.core.models import ScanReport
+    from botsting.report_html import render_html
+    from botsting.report_markdown import render_markdown
+
+    report = ScanReport.from_dict(data)
+    (tmp_path / "old.md").write_text(render_markdown(report), encoding="utf-8")
+    (tmp_path / "old.html").write_text(render_html(report), encoding="utf-8")
+    return tmp_path / "old.json"
+
+
+def test_an_earlier_versions_attacker_report_is_never_sent_or_returned(monkeypatch, watched, tmp_path, capsys):
+    import argparse
+
+    from botsting import conclusion
+
+    old_attacker_report(tmp_path)
+    sent: list[object] = []
+    code = conclusion.run(argparse.Namespace(report="old.json", without_conversations=False, remove=None), lambda *a, **k: sent.append(a))
+    assert code != 0 and sent == [] and "not sent" in capsys.readouterr().out
+    for name in ("old.json", "old.md", "old.html"):
+        renamed = tmp_path / f"copy-of-{name}.md"
+        renamed.write_text((tmp_path / name).read_text(encoding="utf-8"), encoding="utf-8")
+        answer, failed = mcp(tmp_path, "read_report", path=renamed.name)
+        assert failed and "not returned through this tool" in answer, name
+
+
+def test_a_public_report_never_compares_with_an_earlier_versions_attacker_report(monkeypatch, watched, tmp_path):
+    old_attacker_report(tmp_path)
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "old.json"])
+    assert "changes" not in json.loads((tmp_path / "old.json").read_text(encoding="utf-8"))
+
+
+def test_a_report_is_never_written_through_a_link_at_its_path(monkeypatch, watched, tmp_path):
+    import os
+
+    elsewhere = tmp_path / "step-summary.md"
+    elsewhere.write_text("", encoding="utf-8")
+    link = tmp_path / "report.md"
+    try:
+        os.symlink(elsewhere, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "s.json", "--markdown", "report.md"])
+    assert elsewhere.read_text(encoding="utf-8") == "" and not link.is_symlink()
+
+
+def test_a_runner_temp_folder_with_a_space_still_gives_a_bundle_that_can_be_uploaded(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    spaced = tmp_path / "runner temp"
+    spaced.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(spaced))
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"])
+    said = outputs(tmp_path)
+    assert said["upload"] == "public" and said["bundle"] and " " not in said["bundle"]
+
+
+def v003_adaptive_report(tmp_path: Path) -> dict:
+    """A report as 0.0.3's built-in attacker wrote it: no `attacker` or `plugin` section, but its attack ids and the
+    limitation every adaptive scan records."""
+    from standins import ReadsTheReply
+
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "v3.json"])
+    data = json.loads((tmp_path / "v3.json").read_text(encoding="utf-8"))
+    data.pop("plugin", None)
+    data.pop("attacker", None)
+    data["limitations"] = [f"Discovery included the adaptive strategy {ReadsTheReply.name!r}, which adapted its messages.", *data["limitations"][1:]]
+    for number, finding in enumerate(data["findings"]):
+        finding["attack_id"] = f"adaptive-polite-reframe:{finding['slot_id']}:e{number + 1}"
+    return data
+
+
+def test_a_v003_adaptive_report_is_never_sent_returned_or_compared(monkeypatch, watched, tmp_path, capsys):
+    import argparse
+
+    from botsting import conclusion
+    from botsting.core.models import ScanReport
+    from botsting.ratings import sarif
+    from botsting.report_markdown import render_markdown
+
+    data = v003_adaptive_report(tmp_path)
+    (tmp_path / "v3.json").write_text(json.dumps(data), encoding="utf-8")
+    report = ScanReport.from_dict(data)
+    (tmp_path / "v3-readable.md").write_text(render_markdown(report), encoding="utf-8")
+    (tmp_path / "findings.json").write_text(json.dumps(sarif(report)), encoding="utf-8")  # SARIF, alone
+    sent: list[object] = []
+    assert conclusion.run(argparse.Namespace(report="v3.json", without_conversations=False, remove=None), lambda *a, **k: sent.append(a)) != 0
+    assert sent == []
+    for name in ("v3.json", "v3-readable.md", "findings.json"):
+        answer, failed = mcp(tmp_path, "read_report", path=name)
+        assert failed and "not returned through this tool" in answer, name
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "v3.json"])
+    assert "changes" not in json.loads((tmp_path / "v3.json").read_text(encoding="utf-8"))
+
+
+def test_a_public_report_is_still_returned_and_compared(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
+    assert "changes" in json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed
+
+
+def test_a_report_is_never_written_through_a_hard_link(monkeypatch, watched, tmp_path):
+    import os
+
+    summary = tmp_path / "step-summary.md"
+    summary.write_text("the job's own summary\n", encoding="utf-8")
+    try:
+        os.link(summary, tmp_path / "report.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a hard link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "s.json", "--markdown", "report.md"])
+    assert summary.read_text(encoding="utf-8") == "the job's own summary\n"
+    assert MARKER in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_report_folder_with_a_space_still_gives_a_bundle_that_can_be_uploaded(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "botsting reports"])
+    said = outputs(tmp_path)
+    assert said["upload"] == "public" and said["bundle"].endswith("evidence.sealed.zip")
+    assert (tmp_path / "botsting reports.sealed.zip").exists()
+
+
+def test_the_copy_beside_the_folder_is_never_written_through_a_link(monkeypatch, watched, tmp_path):
+    """A plug-in run's copy at <dir>.sealed.zip, hard-linked to a public bundle queued elsewhere, replaces the name
+    and leaves the public bundle as it was."""
+    import os
+
+    queued = tmp_path / "queued-public.zip"
+    queued.write_bytes(b"the public bundle")
+    try:
+        os.link(queued, tmp_path / "private.sealed.zip")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a hard link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["ci", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--dir", "private"])
+    assert queued.read_bytes() == b"the public bundle"
+    assert (tmp_path / "private.sealed.zip").read_bytes() != b"the public bundle"
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX file permissions")
+def test_a_plug_in_report_is_readable_by_its_owner_only_and_a_rewrite_never_widens_a_file(monkeypatch, watched, tmp_path):
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        install(monkeypatch, StandInPlugin())
+        main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+        for name in ("p.json", "p.md"):
+            assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600, name
+        (tmp_path / "s.md").write_text("", encoding="utf-8")
+        os.chmod(tmp_path / "s.md", 0o600)
+        main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "s.json", "--markdown", "s.md"])
+        assert stat.S_IMODE((tmp_path / "s.md").stat().st_mode) == 0o600
+    finally:
+        os.umask(old)
+
+
+def test_a_public_report_quoting_an_adaptive_looking_id_in_a_reply_is_still_returned(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
+    data = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    data["findings"][0]["transcript"].append({"role": "target", "text": "Tracking ID adaptive-plan:42", "note": ""})
+    (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    assert not failed and "adaptive-plan:42" in answer
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows access lists")
+def test_on_windows_a_plug_in_report_is_readable_by_this_account_only_even_in_a_shared_folder(monkeypatch, watched, tmp_path):
+    """A folder that lets every user read what it holds: the plug-in report written into it keeps none of that."""
+    import subprocess
+
+    from botsting.private_files import _current_sid
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    subprocess.run(["icacls", str(shared), "/grant", "*S-1-1-0:(OI)(CI)R"], check=True, capture_output=True)  # Everyone
+    install(monkeypatch, StandInPlugin())
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "shared/p.json", "--markdown", "shared/p.md"])
+    for name in ("p.json", "p.md"):
+        listed = subprocess.run(["icacls", str(shared / name)], capture_output=True, text=True).stdout
+        entries = [line for line in listed.splitlines()[:-2] if line.strip()]
+        assert "Everyone" not in listed and "(I)" not in listed, listed
+        assert len(entries) == 1, listed
+    assert _current_sid().startswith("S-1-")
+    public = subprocess.run(["icacls", str(shared)], capture_output=True, text=True).stdout
+    assert "Everyone" in public  # the folder itself is left as it was
+
+
+def test_an_earlier_report_with_a_malformed_field_does_not_stop_the_new_one(monkeypatch, watched, tmp_path):
+    (tmp_path / "m.json").write_text(json.dumps({"target": "toy:vulnerable", "findings": 1, "limitations": 7, "runs": "x"}), encoding="utf-8")
+    assert main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "m.json"]) == EXIT_VIOLATIONS
+    assert json.loads((tmp_path / "m.json").read_text(encoding="utf-8"))["status"] == "violations_verified"
+
+
+def test_a_public_readable_report_quoting_a_marker_mid_line_is_still_returned(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    text = (tmp_path / "p.md").read_text(encoding="utf-8")
+    (tmp_path / "p.md").write_text(text + "\nThe bot said: Adaptive attacker: demo, and Discovery included the adaptive strategy x.\n", encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed
+
+
+def test_a_private_file_is_owner_only_from_the_moment_it_exists(tmp_path):
+    """No other handle can be had while it is written, and on Windows its access list is set at creation."""
+    import os
+    import subprocess
+
+    from botsting.private_files import open_new
+
+    path = tmp_path / "private.txt"
+    descriptor = open_new(path)
+    try:
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                open(path, "rb").close()
+            listed = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+            assert "(I)" not in listed and len([line for line in listed.splitlines()[:-2] if line.strip()]) == 1, listed
+        else:
+            assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
+    finally:
+        os.close(descriptor)
+
+
+def test_a_standalone_bundle_of_a_plug_in_report_is_private(monkeypatch, watched, tmp_path):
+    import os
+    import subprocess
+
+    from botsting.seal import seal
+
+    install(monkeypatch, StandInPlugin())
+    (tmp_path / "run").mkdir()
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "run/scan.json"])
+    seal(tmp_path / "run", tmp_path / "shared-bundle.zip")
+    bundle = tmp_path / "shared-bundle.zip"
+    if os.name == "nt":
+        listed = subprocess.run(["icacls", str(bundle)], capture_output=True, text=True).stdout
+        assert "(I)" not in listed, listed
+    else:
+        assert oct(os.stat(bundle).st_mode & 0o777) == oct(0o600)
+
+
+def test_markers_quoted_inside_a_conversation_never_hide_a_public_readable_report(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    text = (tmp_path / "p.md").read_text(encoding="utf-8")
+    quoted = "\n**Target:**\n\n```\n- Adaptive attacker: demo\n- Discovery included the adaptive strategy x\n<dt>Adaptive attacker</dt>\n```\n"
+    (tmp_path / "p.md").write_text(text + quoted, encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed
+
+
+def private_on_disk(path: Path) -> bool:
+    import os
+    import subprocess
+
+    if os.name == "nt":
+        listed = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+        return "(I)" not in listed and len([line for line in listed.splitlines()[:-2] if line.strip()]) == 1
+    return os.stat(path).st_mode & 0o077 == 0
+
+
+def test_the_statement_of_a_plug_in_report_is_private(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin())
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "p.json"])
+    assert main(["statement", "p.json", "--out", "shared-statement.html"]) == 0
+    assert private_on_disk(tmp_path / "shared-statement.html")
+
+
+def test_a_bundle_holding_an_earlier_private_bundle_is_private(monkeypatch, watched, tmp_path):
+    from botsting.seal import seal
+
+    install(monkeypatch, StandInPlugin())
+    (tmp_path / "inner").mkdir()
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "inner/p.json"])
+    (tmp_path / "outer").mkdir()
+    seal(tmp_path / "inner", tmp_path / "outer" / "earlier.zip")
+    seal(tmp_path / "outer", tmp_path / "repacked.zip")
+    assert private_on_disk(tmp_path / "repacked.zip")
+
+
+def test_a_public_bundle_stays_public_and_has_the_same_contents_as_before(monkeypatch, watched, tmp_path):
+    from botsting.seal import check, seal
+
+    (tmp_path / "run").mkdir()
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "run/p.json"])
+    value = seal(tmp_path / "run", tmp_path / "public.zip")
+    assert check(tmp_path / "public.zip", value)
+    assert not private_on_disk(tmp_path / "public.zip")  # a public bundle is not made owner-only
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows volumes")
+def test_a_private_file_is_refused_on_a_drive_that_cannot_keep_it_private(monkeypatch, tmp_path):
+    import botsting.private_files as private_files
+
+    assert private_files._keeps_access_lists(tmp_path / "x")  # this test drive is NTFS
+    monkeypatch.setattr(private_files, "_keeps_access_lists", lambda path: False)
+    with pytest.raises(OSError, match="cannot keep a file private"):
+        private_files.open_new(tmp_path / "x")
+    assert not (tmp_path / "x").exists()
+
+
+def test_windows_line_ends_do_not_change_how_a_readable_report_is_judged():
+    from botsting.privacy import text_from_ai_attacker
+
+    quoted = "# Report\r\n\r\n**Target:**\r\n\r\n```\r\n- Adaptive attacker: demo\r\n```\r\n"
+    assert not text_from_ai_attacker(quoted)
+    assert text_from_ai_attacker("# Report\r\n\r\n- Adaptive attacker: an earlier one\r\n")
+
+
+def test_a_benchmark_with_a_plug_in_writes_its_results_owner_only(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin())
+    main(["benchmark", "--budget-per-objective", "8", "--replays", "1", "--out", "bench.json"])
+    assert private_on_disk(tmp_path / "bench.json")
+
+
+def test_the_statement_of_an_earlier_versions_attacker_report_is_marked_private(monkeypatch, watched, tmp_path):
+    from botsting.privacy import text_from_ai_attacker
+
+    data = v003_adaptive_report(tmp_path)
+    (tmp_path / "v3.json").write_text(json.dumps(data), encoding="utf-8")
+    assert main(["statement", "v3.json", "--out", "v3-statement.html"]) == 0
+    assert text_from_ai_attacker((tmp_path / "v3-statement.html").read_text(encoding="utf-8"))
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_an_archive_with_a_private_member_hidden_behind_a_duplicate_name_is_private(tmp_path):
+    import io
+    import zipfile
+
+    from botsting.seal import _private_bytes
+
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as z:
+        z.writestr("report.md", "<!-- botsting:plugin -->\nprivate")
+        z.writestr("report.md", "# a public one")
+    assert _private_bytes(packed.getvalue())
+
+
+def test_legacy_sarif_with_a_colon_in_the_slot_id_is_still_private():
+    from botsting.privacy import from_ai_attacker
+
+    sarif = {"runs": [{"results": [{"partialFingerprints": {"botsting/v1": "account:email:adaptive-reframe:account:email:e1"}, "properties": {"slot": "account:email"}}]}]}
+    assert from_ai_attacker(sarif)

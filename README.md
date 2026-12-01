@@ -436,7 +436,7 @@ On GitHub Actions, use the action in this repository:
     BOTSTING_HARNESS_KEY: ${{ secrets.BOTSTING_HARNESS_KEY }}
 ```
 
-For a scan without an AI-attack plug-in, the readable report appears in the job summary and the sealed bundle (the reports and their manifest) is uploaded as an artifact; with a plug-in, the summary has the headline and counts only and the reports stay on the runner. The step's outputs are `status`, `findings`, `seal` and `bundle`. The scan runs on your runner; nothing is sent to BotSting. The authorization file (`botsting.authorizations.json`) must be present in the job, for example restored from a secret, because it names the person who allowed the test.
+For a scan without an AI-attack plug-in, the readable report appears in the job summary and the sealed bundle (the reports and their manifest) is uploaded as an artifact; with a plug-in, the summary has the headline and counts only and the reports stay on the runner. The step's outputs are `status`, `findings`, `seal`, `bundle` and `upload` (`public` when the bundle may be shared). The scan runs on your runner; nothing is sent to BotSting. The authorization file (`botsting.authorizations.json`) must be present in the job, for example restored from a secret, because it names the person who allowed the test.
 
 ## Let your coding assistant set it up
 

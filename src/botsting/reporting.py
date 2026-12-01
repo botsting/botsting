@@ -10,14 +10,72 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from botsting.core.models import ScanReport
 
 
-def write_file(path: Path, text: str) -> None:
+def _mode_for(path: Path, private: bool) -> int:
+    """Owner-only for a private file; otherwise the permissions of the regular file being replaced (never wider), or
+    the usual 0644 for a new one. The process umask can only narrow either."""
+    import os
+    import stat
+
+    if private:
+        return 0o600
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return 0o644
+    return stat.S_IMODE(found.st_mode) if stat.S_ISREG(found.st_mode) else 0o600
+
+
+def replace_file(path: Path, data: str | bytes, private: bool = False) -> None:
+    """Put `data` at `path` without ever writing through what is there now: a link of any kind (symbolic or hard) or
+    another file. The data goes into a new file beside it, created with the permissions above, which then takes the
+    name."""
+
+    def put(file: Any) -> None:
+        file.write(data.encode("utf-8") if isinstance(data, str) else data)
+
+    replace_file_with(path, put, private, text=isinstance(data, str))
+
+
+def replace_file_with(path: Path, write: Callable[[Any], None], private: bool = False, text: bool = False) -> None:
+    """As replace_file, with the content written by `write(binary_file)`. `text`: line ends are written as the
+    system writes them in text files."""
+    import io
+    import os
+    import secrets
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    fresh = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        if private:
+            from botsting.private_files import open_new
+
+            handle = open_new(fresh)  # owner-only from the moment it exists
+        else:
+            handle = os.open(fresh, flags, _mode_for(path, private))
+        with os.fdopen(handle, "wb") as raw:
+            if text and os.linesep != "\n":
+                buffer = io.BytesIO()
+                write(buffer)
+                raw.write(buffer.getvalue().replace(b"\n", os.linesep.encode()))
+            else:
+                write(raw)
+        os.replace(fresh, path)
+    finally:
+        if fresh.exists():
+            fresh.unlink()
+
+
+def write_file(path: Path, text: str, private: bool = False) -> None:
+    """Write a report file (see replace_file). `private`: the report came from an AI attacker, so it is owner-only."""
+    replace_file(path, text, private)
 
 
 def earlier_report(out: Path) -> object:
@@ -59,32 +117,33 @@ def write_reports(
     """
     # Read the report this one replaces first: it is what "since the last scan" is measured against.
     previous = earlier_report(out)
+    private = bool(report.plugin)  # a report an AI-attack plug-in took part in is readable by its owner only
     texts: dict[str, str] = {}
     texts["scan.botsting.json"] = json.dumps(with_ratings(report, previous), indent=2)
-    write_file(out, texts["scan.botsting.json"])
+    write_file(out, texts["scan.botsting.json"], private)
     paths = [("Report (JSON)", str(out.resolve()))]
     if statement is not None:
         from botsting.statement import fingerprint, render_statement
 
         # The statement carries the fingerprint of the report file exactly as it was just written.
-        write_file(statement, render_statement(report, fingerprint(out.read_bytes())))
+        write_file(statement, render_statement(report, fingerprint(out.read_bytes())), private)
         paths.append(("Scan statement (one page, to show someone)", str(statement.resolve())))
     if sarif is not None:
         from botsting import ratings
 
-        write_file(sarif, json.dumps(ratings.sarif(report), indent=2))
+        write_file(sarif, json.dumps(ratings.sarif(report), indent=2), private)
         paths.append(("For a code-scanning dashboard (SARIF)", str(sarif.resolve())))
     if markdown is not None:
         from botsting.report_markdown import render_markdown
 
         texts["report.md"] = render_markdown(report, str(out), previous)
-        write_file(markdown, texts["report.md"])
+        write_file(markdown, texts["report.md"], private)
         paths.append(("Readable report", str(markdown.resolve())))
     if html is not None:
         from botsting.report_html import render_html
 
         texts["report.html"] = render_html(report, str(out), previous)
-        write_file(html, texts["report.html"])
+        write_file(html, texts["report.html"], private)
         paths.insert(0, ("Report to open in a browser", str(html.resolve())))
     if keep is not None:
         # What this call wrote, as it wrote it (`ci` seals and summarizes from these, never from the files).

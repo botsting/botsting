@@ -82,7 +82,11 @@ def _verdict(report: ScanReport) -> tuple[str, str]:
     return "unsure", "The scan could not reach a conclusion."
 
 
-def render_statement(report: ScanReport, report_sha256: str = "") -> str:
+def render_statement(report: ScanReport, report_sha256: str = "", private: bool | None = None) -> str:
+    """`private`: the report came from an AI attacker (default: it has a plug-in section). Such a statement opens
+    with the plug-in marker, so it is recognized as private wherever it goes."""
+    if private is None:
+        private = bool(report.plugin)
     """The statement as one HTML page that loads nothing and prints on one sheet."""
     kind, headline = _verdict(report)
     result = ratings.grade(report)
@@ -133,7 +137,7 @@ def render_statement(report: ScanReport, report_sha256: str = "") -> str:
         )
     return (
         "<!doctype html>\n"
-        + (PLUGIN_MARKER + "\n" if report.plugin else "")
+        + (PLUGIN_MARKER + "\n" if private else "")
         + '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
@@ -154,9 +158,16 @@ def run(args: argparse.Namespace) -> int:
     except (ValueError, KeyError, TypeError):
         print(f"error: {source} is not a BotSting scan report (the file a scan writes as scan.botsting.json)")
         return EXIT_FAILED
+    from botsting.privacy import text_from_ai_attacker
+    from botsting.reporting import write_file
+
     out = Path(args.out) if args.out else source.with_name("statement.html")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_statement(report, fingerprint(raw)), encoding="utf-8")
+    private = bool(report.plugin) or text_from_ai_attacker(raw.decode("utf-8", "replace"))
+    try:
+        write_file(out, render_statement(report, fingerprint(raw), private), private)
+    except OSError as error:
+        print(f"error: could not write {out}: {error.strerror or error}")
+        return EXIT_FAILED
     print(f"Scan statement written to {out.resolve()}")
     print("Open it in a browser; printing it from there gives a one-page PDF.")
     return EXIT_OK

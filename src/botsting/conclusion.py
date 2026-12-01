@@ -77,7 +77,9 @@ def load(path: Path) -> dict[str, Any]:
     wanted = ("tool_version", "status", "slots", "findings", "attacks_run")
     if not isinstance(data, dict) or any(key not in data for key in wanted) or data.get("status") not in _STATUSES:
         raise ConclusionError(f"{path} is not a BotSting scan report (the file a scan writes as scan.botsting.json)")
-    if data.get("plugin"):
+    from botsting.privacy import from_ai_attacker
+
+    if from_ai_attacker(data):
         raise ConclusionError("reports from AI-attack plug-ins are not sent")
     return data
 

@@ -102,16 +102,25 @@ def _claim(directory: Path) -> Path | None:
     return marker
 
 
-def _seal_texts(texts: dict[str, str], name: str) -> tuple[str, Path]:
+def _copy_into(source: Path, file: object) -> None:
+    with source.open("rb") as read:
+        shutil.copyfileobj(read, file)  # type: ignore[arg-type]
+
+
+def _seal_texts(texts: dict[str, str]) -> tuple[str, Path]:
     """Seal exactly these texts, written as the reports were, from a new private folder only this run knows, into a
     bundle in that folder. Returns the seal and the bundle's path, which no other run can have."""
     from botsting.reporting import write_file
 
-    private = Path(tempfile.mkdtemp(prefix="botsting-ci-", dir=os.environ.get("RUNNER_TEMP") or None))
+    bases = [os.environ.get("RUNNER_TEMP"), tempfile.gettempdir(), os.getcwd()]
+    base = next((b for b in bases if b and _PLAIN_PATH.fullmatch(str(Path(b) / "botsting-ci-x" / "evidence.sealed.zip").replace(os.sep, "/"))), None)
+    from botsting.private_files import new_folder
+
+    private = new_folder(base, "botsting-ci-")  # only this account can use it, from the moment it exists
     run = private / "run"
     for file_name, text in texts.items():
-        write_file(run / file_name, text)
-    bundle = private / f"{name}.sealed.zip"
+        write_file(run / file_name, text, private=True)
+    bundle = private / "evidence.sealed.zip"  # a fixed name: the folder is what makes it this run's
     value = seal(run, bundle)
     shutil.rmtree(run, ignore_errors=True)
     return value, bundle
@@ -150,14 +159,17 @@ def _ci(args: argparse.Namespace) -> int:
     beside = directory.with_name(directory.name + ".sealed.zip")
     if texts:
         try:
-            value, bundle = _seal_texts(texts, directory.name)
+            value, bundle = _seal_texts(texts)
             print(f"Seal: {value}")
         except (SealError, OSError) as error:
             unsealed = True
             print(f"error: the evidence was not sealed: {error}", file=sys.stderr)
     if value:
         try:
-            shutil.copyfile(bundle, beside)  # for people; the job uses the run's own bundle
+            from botsting.reporting import replace_file_with
+
+            # For people; the job uses the run's own bundle. Never written through what is at that path.
+            replace_file_with(beside, lambda file: _copy_into(bundle, file), private=plugin)
             print(f"Evidence bundle: {beside}")
         except OSError as error:
             print(f"note: the bundle was not copied to {beside}: {error}; it is at {bundle}", file=sys.stderr)
