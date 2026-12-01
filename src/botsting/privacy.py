@@ -25,6 +25,8 @@ STRATEGY_LINE = "Discovery included the adaptive strategy"
 _OPENING = re.compile(r"\A\s*(?:<!doctype html>\s*)?" + re.escape(PLUGIN_MARKER), re.IGNORECASE)
 _MARKDOWN_ITEM = re.compile(r"^- (?:" + re.escape(STRATEGY_LINE) + r"|Adaptive attacker: )", re.MULTILINE)
 _HTML_ITEMS = ("<li>" + STRATEGY_LINE, "<dt>Adaptive attacker</dt>")
+_HTML = re.compile(r"\A\s*<(?:!doctype html|html)\b", re.IGNORECASE)
+_FENCED = re.compile(r"^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
 
 
 def _items(value: Any) -> tuple[Any, ...]:
@@ -73,4 +75,8 @@ def text_from_ai_attacker(text: str) -> bool:
         data = None
     if isinstance(data, dict):
         return from_ai_attacker(data)
-    return bool(_OPENING.match(text) or _MARKDOWN_ITEM.search(text)) or any(item in text for item in _HTML_ITEMS)
+    if _OPENING.match(text):
+        return True
+    if _HTML.match(text):  # a browser report or statement: conversations in it are escaped
+        return any(item in text for item in _HTML_ITEMS)
+    return bool(_MARKDOWN_ITEM.search(_FENCED.sub("", text)))  # a readable report, outside quoted conversations

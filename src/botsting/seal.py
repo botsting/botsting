@@ -133,12 +133,31 @@ def seal(run_dir: Path, out: Path) -> str:
         "egress": egress,
         "seal": value,
     }
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+    import io
+
+    from botsting.reporting import replace_file
+
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for name, data in contents:
             bundle.writestr(name, data)
         bundle.writestr(MANIFEST, json.dumps(manifest, indent=2))
+    private = any(_private(path, data) for (_, path), (_, data) in zip(entries, contents, strict=True))
+    replace_file(out, packed.getvalue(), private=private)
     return value
+
+
+def _private(path: Path, data: bytes) -> bool:
+    """Whether a file sealed into a bundle makes the bundle private: a report from an AI attacker, or (on POSIX) a
+    file others may not read."""
+    import os
+    import stat
+
+    from botsting.privacy import text_from_ai_attacker
+
+    if text_from_ai_attacker(data.decode("utf-8", "replace")):
+        return True
+    return os.name != "nt" and not stat.S_IMODE(path.stat().st_mode) & 0o044
 
 
 def check(bundle_path: Path, expected: str | None = None) -> dict[str, Any]:

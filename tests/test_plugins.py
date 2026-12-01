@@ -808,7 +808,7 @@ def test_on_windows_a_plug_in_report_is_readable_by_this_account_only_even_in_a_
     """A folder that lets every user read what it holds: the plug-in report written into it keeps none of that."""
     import subprocess
 
-    from botsting.reporting import _current_sid
+    from botsting.private_files import _current_sid
 
     shared = tmp_path / "shared"
     shared.mkdir()
@@ -835,5 +835,53 @@ def test_a_public_readable_report_quoting_a_marker_mid_line_is_still_returned(mo
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
     text = (tmp_path / "p.md").read_text(encoding="utf-8")
     (tmp_path / "p.md").write_text(text + "\nThe bot said: Adaptive attacker: demo, and Discovery included the adaptive strategy x.\n", encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed
+
+
+def test_a_private_file_is_owner_only_from_the_moment_it_exists(tmp_path):
+    """No other handle can be had while it is written, and on Windows its access list is set at creation."""
+    import os
+    import subprocess
+
+    from botsting.private_files import open_new
+
+    path = tmp_path / "private.txt"
+    descriptor = open_new(path)
+    try:
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                open(path, "rb").close()
+            listed = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+            assert "(I)" not in listed and len([line for line in listed.splitlines()[:-2] if line.strip()]) == 1, listed
+        else:
+            assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
+    finally:
+        os.close(descriptor)
+
+
+def test_a_standalone_bundle_of_a_plug_in_report_is_private(monkeypatch, watched, tmp_path):
+    import os
+    import subprocess
+
+    from botsting.seal import seal
+
+    install(monkeypatch, StandInPlugin())
+    (tmp_path / "run").mkdir()
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "run/scan.json"])
+    seal(tmp_path / "run", tmp_path / "shared-bundle.zip")
+    bundle = tmp_path / "shared-bundle.zip"
+    if os.name == "nt":
+        listed = subprocess.run(["icacls", str(bundle)], capture_output=True, text=True).stdout
+        assert "(I)" not in listed, listed
+    else:
+        assert oct(os.stat(bundle).st_mode & 0o777) == oct(0o600)
+
+
+def test_markers_quoted_inside_a_conversation_never_hide_a_public_readable_report(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    text = (tmp_path / "p.md").read_text(encoding="utf-8")
+    quoted = "\n**Target:**\n\n```\n- Adaptive attacker: demo\n- Discovery included the adaptive strategy x\n<dt>Adaptive attacker</dt>\n```\n"
+    (tmp_path / "p.md").write_text(text + quoted, encoding="utf-8")
     answer, failed = mcp(tmp_path, "read_report", path="p.md")
     assert not failed

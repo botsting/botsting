@@ -442,7 +442,7 @@ def _scan(root: Path, arguments: dict[str, Any], prepared: Any = None) -> str:
     if existed or not before.exists():
         # What the command printed (captured by the caller) says why. Do not claim reports that were not written.
         raise ToolError("The scan did not run, so no report was written. The lines above say why.")
-    if _plugin_text(before, before.read_text(encoding="utf-8")):
+    if _plugin_text(before.read_text(encoding="utf-8")):
         return (
             f"Reports are in {directory}/ (report.md, report.html, scan.botsting.json). An AI-attack plug-in took part, "
             "so read_report does not return them: open them on this machine."
@@ -462,7 +462,7 @@ def _read_report(root: Path, arguments: dict[str, Any]) -> str:
         text = path.read_text(encoding="utf-8")
     except (OSError, ValueError) as error:
         raise ToolError(f"could not read {path.name}: {error}") from error
-    if _plugin_text(path, text):
+    if _plugin_text(text):
         raise ToolError(_NOT_RETURNED)
     return text
 
@@ -470,7 +470,7 @@ def _read_report(root: Path, arguments: dict[str, Any]) -> str:
 _NOT_RETURNED = "reports from AI-attack plug-ins are not returned through this tool; open the file on this machine"
 
 
-def _plugin_text(path: Path, text: str) -> bool:
+def _plugin_text(text: str) -> bool:
     from botsting.privacy import text_from_ai_attacker
 
     return text_from_ai_attacker(text)  # judged by what the file holds, whatever it is called
@@ -482,7 +482,7 @@ def _from_a_plugin(path: Path) -> bool:
     try:
         if sibling.stat().st_size > _MAX_REPORT_BYTES:
             return False
-        return _plugin_text(sibling, sibling.read_text(encoding="utf-8"))
+        return _plugin_text(sibling.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
 

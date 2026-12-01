@@ -109,10 +109,9 @@ def _seal_texts(texts: dict[str, str]) -> tuple[str, Path]:
 
     bases = [os.environ.get("RUNNER_TEMP"), tempfile.gettempdir(), os.getcwd()]
     base = next((b for b in bases if b and _PLAIN_PATH.fullmatch(str(Path(b) / "botsting-ci-x" / "evidence.sealed.zip").replace(os.sep, "/"))), None)
-    from botsting.reporting import owner_only
+    from botsting.private_files import new_folder
 
-    private = Path(tempfile.mkdtemp(prefix="botsting-ci-", dir=base))
-    owner_only(private, folder=True)  # on Windows, mkdtemp's mode does not limit readers on every Python version
+    private = new_folder(base, "botsting-ci-")  # only this account can use it, from the moment it exists
     run = private / "run"
     for file_name, text in texts.items():
         write_file(run / file_name, text, private=True)
