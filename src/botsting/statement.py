@@ -154,9 +154,16 @@ def run(args: argparse.Namespace) -> int:
     except (ValueError, KeyError, TypeError):
         print(f"error: {source} is not a BotSting scan report (the file a scan writes as scan.botsting.json)")
         return EXIT_FAILED
+    from botsting.privacy import text_from_ai_attacker
+    from botsting.reporting import write_file
+
     out = Path(args.out) if args.out else source.with_name("statement.html")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_statement(report, fingerprint(raw)), encoding="utf-8")
+    private = bool(report.plugin) or text_from_ai_attacker(raw.decode("utf-8", "replace"))
+    try:
+        write_file(out, render_statement(report, fingerprint(raw)), private)
+    except OSError as error:
+        print(f"error: could not write {out}: {error.strerror or error}")
+        return EXIT_FAILED
     print(f"Scan statement written to {out.resolve()}")
     print("Open it in a browser; printing it from there gives a one-page PDF.")
     return EXIT_OK

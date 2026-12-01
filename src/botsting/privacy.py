@@ -69,6 +69,7 @@ def text_from_ai_attacker(text: str) -> bool:
     reply that happens to quote one of the markers cannot make a public report look private. Readable and browser
     reports and statements are judged by the markers in their metadata: the plug-in marker on the first line, the
     adaptive-strategy limitation every such scan records (in every version), and older versions' attacker line."""
+    text = text.replace("\r\n", "\n")
     try:
         data = json.loads(text)
     except ValueError:

@@ -53,6 +53,26 @@ def _current_sid() -> str:
     return _SID[0]
 
 
+def _keeps_access_lists(path: Path) -> bool:
+    """Whether the volume holding `path` stores access lists (NTFS, ReFS) and so can keep a file private."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    volume = ctypes.create_unicode_buffer(1024)
+    if not kernel32.GetVolumePathNameW(str(path.parent.resolve()), volume, 1024):
+        return False
+    flags = wintypes.DWORD()
+    if not kernel32.GetVolumeInformationW(volume.value, None, 0, None, None, ctypes.byref(flags), None, 0):
+        return False
+    return bool(flags.value & 0x00000008)  # FILE_PERSISTENT_ACLS
+
+
 def _create_windows(path: Path, folder: bool) -> int | None:
     """Create a file (returning a write-only descriptor) or a folder with an owner-only, protected access list."""
     import ctypes
@@ -75,6 +95,8 @@ def _create_windows(path: Path, folder: bool) -> int | None:
     kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
     kernel32.CreateDirectoryW.restype = wintypes.BOOL
 
+    if not _keeps_access_lists(path):
+        raise OSError(f"the drive holding {path.parent} cannot keep a file private (no access lists, as on FAT or exFAT)")
     inherit = "OICI" if folder else ""
     descriptor = wintypes.LPVOID()
     if not convert(f"D:P(A;{inherit};FA;;;{_current_sid()})", 1, ctypes.byref(descriptor), None):

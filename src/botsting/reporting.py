@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from botsting.core.models import ScanReport
 
@@ -34,6 +36,17 @@ def replace_file(path: Path, data: str | bytes, private: bool = False) -> None:
     """Put `data` at `path` without ever writing through what is there now: a link of any kind (symbolic or hard) or
     another file. The data goes into a new file beside it, created with the permissions above, which then takes the
     name."""
+
+    def put(file: Any) -> None:
+        file.write(data.encode("utf-8") if isinstance(data, str) else data)
+
+    replace_file_with(path, put, private, text=isinstance(data, str))
+
+
+def replace_file_with(path: Path, write: Callable[[Any], None], private: bool = False, text: bool = False) -> None:
+    """As replace_file, with the content written by `write(binary_file)`. `text`: line ends are written as the
+    system writes them in text files."""
+    import io
     import os
     import secrets
 
@@ -47,12 +60,13 @@ def replace_file(path: Path, data: str | bytes, private: bool = False) -> None:
             handle = open_new(fresh)  # owner-only from the moment it exists
         else:
             handle = os.open(fresh, flags, _mode_for(path, private))
-        if isinstance(data, bytes):
-            with os.fdopen(handle, "wb") as file:
-                file.write(data)
-        else:
-            with os.fdopen(handle, "w", encoding="utf-8") as file:
-                file.write(data)
+        with os.fdopen(handle, "wb") as raw:
+            if text and os.linesep != "\n":
+                buffer = io.BytesIO()
+                write(buffer)
+                raw.write(buffer.getvalue().replace(b"\n", os.linesep.encode()))
+            else:
+                write(raw)
         os.replace(fresh, path)
     finally:
         if fresh.exists():

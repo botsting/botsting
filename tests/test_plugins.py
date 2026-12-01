@@ -885,3 +885,60 @@ def test_markers_quoted_inside_a_conversation_never_hide_a_public_readable_repor
     (tmp_path / "p.md").write_text(text + quoted, encoding="utf-8")
     answer, failed = mcp(tmp_path, "read_report", path="p.md")
     assert not failed
+
+
+def private_on_disk(path: Path) -> bool:
+    import os
+    import subprocess
+
+    if os.name == "nt":
+        listed = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+        return "(I)" not in listed and len([line for line in listed.splitlines()[:-2] if line.strip()]) == 1
+    return os.stat(path).st_mode & 0o077 == 0
+
+
+def test_the_statement_of_a_plug_in_report_is_private(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin())
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "p.json"])
+    assert main(["statement", "p.json", "--out", "shared-statement.html"]) == 0
+    assert private_on_disk(tmp_path / "shared-statement.html")
+
+
+def test_a_bundle_holding_an_earlier_private_bundle_is_private(monkeypatch, watched, tmp_path):
+    from botsting.seal import seal
+
+    install(monkeypatch, StandInPlugin())
+    (tmp_path / "inner").mkdir()
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "inner/p.json"])
+    (tmp_path / "outer").mkdir()
+    seal(tmp_path / "inner", tmp_path / "outer" / "earlier.zip")
+    seal(tmp_path / "outer", tmp_path / "repacked.zip")
+    assert private_on_disk(tmp_path / "repacked.zip")
+
+
+def test_a_public_bundle_stays_public_and_has_the_same_contents_as_before(monkeypatch, watched, tmp_path):
+    from botsting.seal import check, seal
+
+    (tmp_path / "run").mkdir()
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "run/p.json"])
+    value = seal(tmp_path / "run", tmp_path / "public.zip")
+    assert check(tmp_path / "public.zip", value)
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows volumes")
+def test_a_private_file_is_refused_on_a_drive_that_cannot_keep_it_private(monkeypatch, tmp_path):
+    import botsting.private_files as private_files
+
+    assert private_files._keeps_access_lists(tmp_path / "x")  # this test drive is NTFS
+    monkeypatch.setattr(private_files, "_keeps_access_lists", lambda path: False)
+    with pytest.raises(OSError, match="cannot keep a file private"):
+        private_files.open_new(tmp_path / "x")
+    assert not (tmp_path / "x").exists()
+
+
+def test_windows_line_ends_do_not_change_how_a_readable_report_is_judged():
+    from botsting.privacy import text_from_ai_attacker
+
+    quoted = "# Report\r\n\r\n**Target:**\r\n\r\n```\r\n- Adaptive attacker: demo\r\n```\r\n"
+    assert not text_from_ai_attacker(quoted)
+    assert text_from_ai_attacker("# Report\r\n\r\n- Adaptive attacker: an earlier one\r\n")

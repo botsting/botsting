@@ -133,17 +133,16 @@ def seal(run_dir: Path, out: Path) -> str:
         "egress": egress,
         "seal": value,
     }
-    import io
+    from botsting.reporting import replace_file_with
 
-    from botsting.reporting import replace_file
+    def pack(file: Any) -> None:
+        with zipfile.ZipFile(file, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for name, data in contents:
+                bundle.writestr(name, data)
+            bundle.writestr(MANIFEST, json.dumps(manifest, indent=2))
 
-    packed = io.BytesIO()
-    with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for name, data in contents:
-            bundle.writestr(name, data)
-        bundle.writestr(MANIFEST, json.dumps(manifest, indent=2))
     private = any(_private(path, data) for (_, path), (_, data) in zip(entries, contents, strict=True))
-    replace_file(out, packed.getvalue(), private=private)
+    replace_file_with(out, pack, private=private)
     return value
 
 
@@ -153,11 +152,28 @@ def _private(path: Path, data: bytes) -> bool:
     import os
     import stat
 
-    from botsting.privacy import text_from_ai_attacker
 
-    if text_from_ai_attacker(data.decode("utf-8", "replace")):
+    if _private_bytes(data):
         return True
     return os.name != "nt" and not stat.S_IMODE(path.stat().st_mode) & 0o044
+
+
+def _private_bytes(data: bytes, depth: int = 0) -> bool:
+    """A report from an AI attacker, or an archive holding one (looked into three levels deep; an archive that cannot
+    be read, or one nested deeper, counts as private)."""
+    import io
+
+    from botsting.privacy import text_from_ai_attacker
+
+    if not data.startswith(b"PK\x03\x04"):
+        return text_from_ai_attacker(data.decode("utf-8", "replace"))
+    if depth >= 3:
+        return True
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as inner:
+            return any(_private_bytes(inner.read(name), depth + 1) for name in inner.namelist() if not name.endswith("/"))
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+        return True
 
 
 def check(bundle_path: Path, expected: str | None = None) -> dict[str, Any]:
