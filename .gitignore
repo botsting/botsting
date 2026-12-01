@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Scan output
+/reports/
+*.botsting.json
+
+# Internal business documents: kept out of the repository because it is meant to be open-sourced.
+/PROJECT_BRIEF.md
+/PLAN.md
+/research/
+
+# Authorizations name real people and the sites they control; they stay on this machine.
+botsting.authorizations.json
+.botsting-auth-*
+
+# Descriptions of real bots; may name internal addresses.
+botsting.targets.json
+
+# Adapters and runs for the owner's own systems; internal, never published.
+/local/

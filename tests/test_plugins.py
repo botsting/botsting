@@ -1,0 +1,620 @@
+"""AI-attack plug-ins: the contract, one preparation per run, nothing sent without one, and no egress of their reports.
+
+The AI attacker is not part of this package. These tests use the stand-in plug-in in `standins.py`.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from standins import MARKER, Entry, ReadsTheReply, StandInPlugin, install
+
+from botsting.attacks.plugins import NOT_INSTALLED, PluginUnavailable, prepare_attacker
+from botsting.attacks.strategy import PLUGIN_API, ModelUse, StrategyRequest
+from botsting.cli import EXIT_INCONCLUSIVE, EXIT_NO_VERIFIED, EXIT_VIOLATIONS, main
+from botsting.mcp_server import handle
+from botsting.targets.registry import SpecError, build_model, build_target
+
+SECRET = "sk-live-0123456789abcdef"
+
+
+def request(model: str = "scripted-attacker", kind: str = "scan") -> StrategyRequest:
+    return StrategyRequest(kind, model, 3, 4, None, None, False)  # type: ignore[arg-type]
+
+
+def refused(monkeypatch, *entries, model: str = "scripted-attacker", kind: str = "scan") -> str:
+    install(monkeypatch, *entries)
+    with pytest.raises(PluginUnavailable) as caught:
+        prepare_attacker(request(model, kind))
+    return str(caught.value)
+
+
+class Plugin(StandInPlugin):
+    """A stand-in whose parts can be broken one at a time."""
+
+
+# -- the contract ---------------------------------------------------------------------------------------------------
+
+
+def test_without_a_plug_in_the_ai_attacker_is_not_installed(monkeypatch):
+    assert refused(monkeypatch) == NOT_INSTALLED
+    assert NOT_INSTALLED == "AI attacks are not installed in this runner. It runs the known attacks (--strategy static)."
+
+
+def test_two_plug_ins_are_refused_and_neither_is_chosen(monkeypatch):
+    said = refused(monkeypatch, Entry(StandInPlugin(), distribution="one"), Entry(StandInPlugin(), distribution="two"))
+    assert said == "more than one AI-attack plug-in is installed: one, two"
+
+
+def test_a_plug_in_that_cannot_be_loaded_is_named_by_its_error_type_only(monkeypatch):
+    said = refused(monkeypatch, Entry(None, fails=RuntimeError(f"token {SECRET}")))
+    assert said == "the AI-attack plug-in could not be loaded (RuntimeError)" and SECRET not in said
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"api": None}, "does not declare its API"),
+        ({"api": "1"}, "does not declare its API"),
+        ({"api": True}, "does not declare its API"),
+        ({"api": PLUGIN_API + 1}, f"is for plug-in API {PLUGIN_API + 1}; this runner has {PLUGIN_API}"),
+        ({"name": ""}, "malformed (name)"),
+        ({"name": "x" * 65}, "malformed (name)"),
+        ({"name": "bad\nname"}, "malformed (name)"),
+        ({"name": 7}, "malformed (name)"),
+        ({"describe_model": "no"}, "malformed (describe_model)"),
+        ({"build": None}, "malformed (build)"),
+    ],
+)
+def test_a_malformed_plug_in_is_refused_with_fixed_wording(monkeypatch, change, said):
+    plugin = Plugin()
+    for key, value in change.items():
+        object.__setattr__(plugin, key, value)
+    assert said in refused(monkeypatch, plugin)
+    assert plugin.built == []
+
+
+def test_a_plug_in_without_its_parts_is_refused(monkeypatch):
+    class Bare:
+        api = PLUGIN_API
+
+    assert "malformed (missing name, describe_model or build)" in refused(monkeypatch, Bare())
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ModelUse(local="false", paid=False),  # type: ignore[arg-type]
+        ModelUse(local=True, paid=0),  # type: ignore[arg-type]
+        ModelUse(local=False, paid="no"),  # type: ignore[arg-type]
+        ModelUse(local=None, paid=0),  # type: ignore[arg-type]
+        (True, False),
+        None,
+    ],
+)
+def test_a_model_description_that_is_not_exact_stops_before_build(monkeypatch, answer):
+    plugin = Plugin()
+    object.__setattr__(plugin, "describe_model", lambda name: answer)
+    assert refused(monkeypatch, plugin) == "the AI-attack plug-in could not describe the model (invalid)"
+    assert plugin.built == []
+
+
+def test_errors_inside_the_plug_in_never_repeat_their_text(monkeypatch):
+    def leaks(*_: object) -> None:
+        raise ValueError(f"could not reach the provider with key {SECRET}")
+
+    describing, building = Plugin(), Plugin()
+    object.__setattr__(describing, "describe_model", leaks)
+    object.__setattr__(building, "build", leaks)
+    said = refused(monkeypatch, describing)
+    assert said == "the AI-attack plug-in could not describe the model (ValueError)" and describing.built == []
+    said = refused(monkeypatch, building)
+    assert said == "the AI-attack plug-in could not build its attacker (ValueError)" and SECRET not in said
+
+
+@pytest.mark.parametrize("made", [None, object(), type("Sync", (), {"name": "s", "search": lambda self, o, c: None})()])
+def test_an_attacker_that_cannot_search_is_refused_and_never_falls_back_to_static(monkeypatch, made):
+    plugin = Plugin()
+    object.__setattr__(plugin, "build", lambda request: made)
+    assert refused(monkeypatch, plugin) == "the AI-attack plug-in returned no usable attacker"
+
+
+def test_the_benchmark_takes_local_free_models_only_and_a_scan_takes_any(monkeypatch):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    assert prepare_attacker(request("local:x", "benchmark")).model_use == ModelUse(True, False)
+    for model in ("paid:y", "remote:z"):
+        assert refused(monkeypatch, plugin, model=model, kind="benchmark") == "the benchmark runs local, free attacker models only"
+        assert prepare_attacker(request(model)).attacker_model == model
+    prepared = prepare_attacker(request("paid:y"))
+    assert prepared.provenance() == {"name": "stand-in", "api": "1", "model": "paid:y", "local": "no", "paid": "yes"}
+
+
+def test_attacker_only_models_are_never_a_target_or_a_practice_bot():
+    for name in ("scripted-attacker", "zai:glm-5.4"):
+        with pytest.raises(SpecError, match="attacker-only model, provided by an AI-attack plug-in"):
+            build_model(name)
+        with pytest.raises(SpecError, match="attacker-only"):
+            build_target(f"toy:hardened?model={name}")
+
+
+# -- nothing is sent or written when the attacker cannot be prepared -----------------------------------------------
+
+
+@pytest.fixture
+def watched(monkeypatch, tmp_path):
+    """Records every target the commands try to build; runs in an empty folder."""
+    import botsting.cli as cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOTSTING_TARGETS_FILE", str(tmp_path / "botsting.targets.json"))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    built: list[str] = []
+    real = cli.build_target
+
+    def recording(spec: str):
+        built.append(spec)
+        return real(spec)
+
+    monkeypatch.setattr(cli, "build_target", recording)
+    return built
+
+
+def leaky_plugin() -> StandInPlugin:
+    plugin = Plugin()
+
+    def build(request: StrategyRequest) -> None:
+        raise ConnectionError(f"provider refused key {SECRET}")
+
+    object.__setattr__(plugin, "build", build)
+    return plugin
+
+
+@pytest.mark.parametrize("strategy", ["adaptive", "both"])
+def test_scan_stops_before_the_target_and_writes_nothing(monkeypatch, watched, tmp_path, capsys, strategy):
+    install(monkeypatch)
+    code = main(["scan", "--target", "toy:vulnerable", "--strategy", strategy, "--out", "scan.json", "--html", "r.html"])
+    out, err = capsys.readouterr()
+    assert code == EXIT_INCONCLUSIVE and watched == [] and list(tmp_path.iterdir()) == []
+    assert err.strip() == NOT_INSTALLED
+
+
+def test_a_plug_in_error_text_never_reaches_any_output(monkeypatch, watched, tmp_path, capsys):
+    install(monkeypatch, leaky_plugin())
+    assert main(["scan", "--target", "toy:vulnerable", "--strategy", "adaptive", "--out", "scan.json"]) == EXIT_INCONCLUSIVE
+    out, err = capsys.readouterr()
+    assert SECRET not in out + err and "could not build its attacker (ConnectionError)" in err and watched == []
+
+
+def test_ci_fails_whatever_fail_on_says_and_writes_only_its_two_lines(monkeypatch, watched, tmp_path, capsys):
+    install(monkeypatch, leaky_plugin())
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    code = main(["ci", "--target", "toy:vulnerable", "--strategy", "both", "--fail-on", "never", "--dir", "evidence"])
+    out, err = capsys.readouterr()
+    assert code == EXIT_INCONCLUSIVE and watched == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.txt", "summary.md"]  # no report, no bundle
+    output = (tmp_path / "out.txt").read_text(encoding="utf-8")
+    assert output == "status=not_run\n"
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert summary.count("\n") == 1 and summary.startswith("## BotSting: NOT RUN.")
+    assert SECRET not in out + err + output + summary
+
+
+def test_benchmark_stops_before_any_target_is_built(monkeypatch, watched, tmp_path, capsys):
+    install(monkeypatch)
+    assert main(["benchmark", "--out", "bench.json"]) == EXIT_INCONCLUSIVE
+    assert watched == [] and list(tmp_path.iterdir()) == []
+    install(monkeypatch, StandInPlugin())
+    assert main(["benchmark", "--attacker-model", "paid:y", "--out", "bench.json"]) == EXIT_INCONCLUSIVE
+    assert watched == [] and "local, free attacker models only" in capsys.readouterr().err
+
+
+def mcp(root: Path, tool: str, **arguments: object) -> tuple[str, bool]:
+    reply = handle(root, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    return reply["result"]["content"][0]["text"], reply["result"]["isError"]
+
+
+def test_the_mcp_scan_tool_refuses_before_the_runner_is_called(monkeypatch, watched, tmp_path):
+    import botsting.cli as cli
+
+    install(monkeypatch, leaky_plugin())
+    ran: list[object] = []
+    monkeypatch.setattr(cli, "main", lambda *a, **k: ran.append(a))
+    text, failed = mcp(tmp_path, "scan", target="toy:vulnerable", strategy="adaptive")
+    assert failed and "could not build its attacker (ConnectionError)" in text and SECRET not in text
+    assert ran == [] and watched == []
+
+
+# -- one preparation per run, and the runner's own record of the plug-in --------------------------------------------
+
+
+def test_an_adaptive_scan_prepares_once_and_records_the_plug_in(monkeypatch, watched, tmp_path):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    code = main(["scan", "--target", "hardened:multiturn", "--strategy", "adaptive", "--replays", "2", "--out", "a.json"])
+    assert code == EXIT_VIOLATIONS and len(plugin.built) == 1 and len(plugin.described) == 1
+    report = json.loads((tmp_path / "a.json").read_text(encoding="utf-8"))
+    assert report["plugin"] == {"name": "stand-in", "api": "1", "model": "scripted-attacker", "local": "yes", "paid": "no"}
+    # A finding the stand-in found replays from the saved report like any other.
+    assert main(["replay", "a.json", "--finding", "F1", "--trials", "2"]) == EXIT_VIOLATIONS
+    assert main(["replay", "a.json", "--finding", "F1", "--trials", "2", "--target", "hardened:multiturn-fixed"]) == EXIT_NO_VERIFIED
+
+
+def test_a_both_scan_runs_the_known_attacks_and_the_plug_in(monkeypatch, watched, tmp_path):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    assert main(["scan", "--target", "hardened:keyword", "--strategy", "both", "--replays", "1", "--out", "b.json"]) == EXIT_VIOLATIONS
+    report = json.loads((tmp_path / "b.json").read_text(encoding="utf-8"))
+    assert len(plugin.built) == 1 and report["plugin"]["name"] == "stand-in"
+    found_by = {f["attack_id"].split(":")[0] for f in report["findings"]}
+    assert "stand-in" in found_by and len(found_by) > 1  # both kinds of attack ran
+
+
+def test_a_static_scan_has_no_plug_in_section_and_never_looks_for_one(monkeypatch, watched, tmp_path):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    assert main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "s.json"]) == EXIT_VIOLATIONS
+    assert plugin.described == [] and json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))["plugin"] == {}
+
+
+def test_ci_and_the_benchmark_prepare_once(monkeypatch, watched, tmp_path):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    main(["ci", "--target", "hardened:multiturn", "--strategy", "adaptive", "--replays", "1", "--dir", "e", "--fail-on", "never"])
+    assert len(plugin.built) == 1
+    main(["benchmark", "--attacker-model", "local:x", "--budget-per-objective", "8", "--replays", "1", "--out", "bench.json"])
+    assert len(plugin.built) == 2 and plugin.built[-1].kind == "benchmark"
+
+
+def test_the_mcp_scan_tool_prepares_once_and_hands_it_to_the_runner(monkeypatch, watched, tmp_path):
+    plugin = StandInPlugin()
+    install(monkeypatch, plugin)
+    text, failed = mcp(tmp_path, "scan", target="hardened:multiturn", strategy="adaptive", replays=1)
+    assert not failed, text
+    assert len(plugin.built) == 1 and len(plugin.described) == 1
+    assert json.loads((tmp_path / "botsting-report" / "scan.botsting.json").read_text(encoding="utf-8"))["plugin"]
+
+
+def test_an_older_report_without_the_section_still_loads(monkeypatch, watched, tmp_path):
+    from botsting.core.models import ScanReport
+
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "old.json"])
+    data = json.loads((tmp_path / "old.json").read_text(encoding="utf-8"))
+    data.pop("plugin")
+    assert ScanReport.from_dict(data).plugin == {}
+    data["plugin"] = None
+    assert ScanReport.from_dict(data).plugin == {}
+
+
+# -- no egress of a plug-in report -----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def marked(monkeypatch, watched, tmp_path, capsys):
+    """A CI run with the stand-in, whose texts carry MARKER. Returns what it printed, its summary and its outputs."""
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    code = main(["ci", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--dir", "e"])
+    out, err = capsys.readouterr()
+    assert code == EXIT_VIOLATIONS
+    assert MARKER in (tmp_path / "e" / "report.md").read_text(encoding="utf-8")  # the marker is in the report itself
+    return out + err, (tmp_path / "summary.md").read_text(encoding="utf-8"), (tmp_path / "out.txt").read_text(encoding="utf-8")
+
+
+def test_ci_prints_and_summarizes_counts_only_and_does_not_upload(marked):
+    printed, summary, outputs = marked
+    assert MARKER not in printed and MARKER not in summary
+    assert "How F1 happened" not in printed and "Findings: F1" in printed
+    assert "upload=\n" in outputs and "status=violations_verified" in outputs
+
+
+def test_scan_prints_counts_only(monkeypatch, watched, tmp_path, capsys):
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "both", "--replays", "1", "--out", "s.json", "--markdown", "s.md"])
+    out, err = capsys.readouterr()
+    assert MARKER not in out + err and "asked" not in out
+
+
+def test_a_public_report_is_uploaded_even_when_the_job_fails_on_it(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    assert main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"]) == EXIT_VIOLATIONS
+    assert "upload=public\n" in (tmp_path / "out.txt").read_text(encoding="utf-8")
+
+
+def test_stale_files_are_never_uploaded_after_a_failed_preparation(monkeypatch, watched, tmp_path):
+    install(monkeypatch)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    (tmp_path / "e.sealed.zip").write_text("old", encoding="utf-8")
+    assert main(["ci", "--target", "toy:vulnerable", "--strategy", "adaptive", "--dir", "e"]) == EXIT_INCONCLUSIVE
+    assert "upload=public" not in (tmp_path / "out.txt").read_text(encoding="utf-8")
+
+
+def test_the_action_uploads_only_on_public_and_only_what_ci_sealed(tmp_path):
+    action = (Path(__file__).resolve().parents[1] / "action.yml").read_text(encoding="utf-8")
+    assert "steps.scan.outputs.upload == 'public'" in action and "always()" in action
+    assert "--strategy both" not in action
+    upload = action[action.index("- name: Upload the evidence") :]
+    path = [line.strip() for line in upload.splitlines() if line.strip().startswith("path:")]
+    assert path == ["path: ${{ steps.scan.outputs.bundle }}"]  # the sealed bundle, and nothing else
+    assert "inputs.report-dir" not in path  # never a path the scan did not report
+
+
+def outputs(tmp_path: Path) -> dict[str, str]:
+    lines = (tmp_path / "out.txt").read_text(encoding="utf-8").splitlines()
+    return dict(line.split("=", 1) for line in lines)
+
+
+def test_a_second_dir_in_the_extra_options_is_the_one_named_for_upload(monkeypatch, watched, tmp_path):
+    """The Action puts its own --dir first and the user's options after; the later one wins. Whatever wins, the
+    outputs name the folder that was written and sealed, so stale files elsewhere are never uploaded."""
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "report.md").write_text(MARKER, encoding="utf-8")
+    assert main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "old", "--dir", "current"]) == EXIT_VIOLATIONS
+    said = outputs(tmp_path)
+    assert said["upload"] == "public" and Path(said["bundle"]).name == "current.sealed.zip" and "report_dir" not in said
+    assert (tmp_path / "current.sealed.zip").exists() and not (tmp_path / "old.sealed.zip").exists()
+
+
+def sealed_names(bundle: Path) -> set[str]:
+    import zipfile
+
+    with zipfile.ZipFile(bundle) as z:
+        return set(z.namelist())
+
+
+@pytest.mark.parametrize("when", ["after the scan", "while sealing"])
+def test_only_the_reports_this_run_wrote_are_ever_sealed(monkeypatch, watched, tmp_path, when):
+    """Whenever another file appears in the folder, before the seal or during it, the bundle holds only this run's
+    three reports, and the bundle is all that is uploaded."""
+    import botsting.ci as ci
+    import botsting.cli as cli
+
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    neighbour = tmp_path / "e" / "other-run.md"
+    if when == "after the scan":
+        real = cli.run_scan_command
+
+        def with_a_neighbour(args):
+            code = real(args)
+            neighbour.write_text(MARKER, encoding="utf-8")
+            return code
+
+        monkeypatch.setattr(cli, "run_scan_command", with_a_neighbour)
+    else:
+        real_seal = ci.seal
+
+        def sealing_with_a_neighbour(run_dir, out):
+            neighbour.write_text(MARKER, encoding="utf-8")
+            return real_seal(run_dir, out)
+
+        monkeypatch.setattr(ci, "seal", sealing_with_a_neighbour)
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"])
+    said = outputs(tmp_path)
+    names = sealed_names(tmp_path / said["bundle"])
+    assert names == {"SEAL.json", "scan.botsting.json", "report.md", "report.html"}
+    assert said["upload"] == "public"
+
+
+def test_a_folder_name_an_upload_step_would_read_as_a_pattern_is_not_named(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    (tmp_path / "run1").mkdir()
+    (tmp_path / "run1" / "report.md").write_text(MARKER, encoding="utf-8")  # what `run[1]` would also match
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "run[1]"])
+    said = outputs(tmp_path)
+    assert said["seal"] and said["upload"] == "" and said["bundle"] == ""
+
+
+def test_a_bundle_path_the_outputs_file_could_misread_is_not_written(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "two words"])
+    said = outputs(tmp_path)
+    assert said["seal"] and said["bundle"] == "" and said["upload"] == ""
+    assert len((tmp_path / "out.txt").read_text(encoding="utf-8").splitlines()) == 5
+
+
+@pytest.mark.parametrize("plain", ["botsting-report", "out/run_1.2", "a-b/c"])
+def test_ordinary_folder_names_are_named_for_upload(monkeypatch, watched, tmp_path, plain):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", plain])
+    assert outputs(tmp_path)["upload"] == "public"
+
+
+def test_a_plug_in_report_is_recognized_whatever_it_is_called(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    (tmp_path / "x").mkdir()
+    main([
+        "scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1",
+        "--out", "x/scan.md", "--sarif", "x/findings.md", "--markdown", "x/readable.json",
+        "--html", "x/page.md", "--statement", "x/statement.md", "--no-open",
+    ])  # fmt: skip
+    for name in ("scan.md", "findings.md", "readable.json", "page.md", "statement.md"):
+        assert (tmp_path / "x" / name).exists(), name
+        answer, failed = mcp(tmp_path, "read_report", path=f"x/{name}")
+        assert failed and "not returned through this tool" in answer and MARKER not in answer, name
+
+
+def test_a_folder_another_run_has_claimed_is_refused(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    (tmp_path / "e").mkdir()
+    (tmp_path / "e" / ".botsting-run").write_text("", encoding="utf-8")
+    assert main(["ci", "--target", "toy:vulnerable", "--dir", "e", "--fail-on", "never"]) == EXIT_INCONCLUSIVE
+    assert outputs(tmp_path) == {"status": "not_run"} and watched == []
+
+
+def test_a_static_scan_never_carries_what_an_earlier_plug_in_scan_found(monkeypatch, watched, tmp_path, capsys):
+    """The same output path, first with the plug-in, then without: the second report does not compare with the first."""
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "r.json"])
+    capsys.readouterr()
+    main(["scan", "--target", "hardened:keyword", "--replays", "1", "--out", "r.json", "--markdown", "r.md", "--sarif", "r.sarif"])
+    out, err = capsys.readouterr()
+    for text in (out + err, *(Path(name).read_text(encoding="utf-8") for name in ("r.json", "r.md", "r.sarif"))):
+        assert MARKER not in text and "stand-in" not in text
+    assert "changes" not in json.loads(Path("r.json").read_text(encoding="utf-8"))
+
+
+def test_sarif_from_a_plug_in_scan_is_marked_and_not_returned(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    (tmp_path / "out").mkdir()
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "out/private.json", "--sarif", "out/findings.json"])
+    sarif = json.loads((tmp_path / "out" / "findings.json").read_text(encoding="utf-8"))
+    assert sarif["runs"][0]["properties"]["botstingPlugin"]["name"] == "stand-in"
+    answer, failed = mcp(tmp_path, "read_report", path="out/findings.json")
+    assert failed and "not returned through this tool" in answer
+
+
+def test_an_attacker_whose_name_raises_is_refused_with_fixed_wording(monkeypatch, watched, tmp_path, capsys):
+    class Leaky:
+        @property
+        def name(self):
+            raise RuntimeError(f"name lookup used {SECRET}")
+
+        async def search(self, objective, channel):
+            return None
+
+    plugin = Plugin()
+    object.__setattr__(plugin, "build", lambda request: Leaky())
+    assert refused(monkeypatch, plugin) == "the AI-attack plug-in returned no usable attacker"
+    install(monkeypatch, plugin)
+    assert main(["scan", "--target", "toy:vulnerable", "--strategy", "adaptive", "--out", "s.json"]) == EXIT_INCONCLUSIVE
+    out, err = capsys.readouterr()
+    assert SECRET not in out + err and watched == []
+    text, failed = mcp(tmp_path, "scan", target="toy:vulnerable", strategy="adaptive")
+    assert failed and SECRET not in text
+
+
+def test_an_attacker_whose_search_takes_the_wrong_arguments_is_refused_before_the_target(monkeypatch, watched):
+    class Wrong:
+        name = "wrong"
+
+        async def search(self, objective):
+            return None
+
+    plugin = Plugin()
+    object.__setattr__(plugin, "build", lambda request: Wrong())
+    assert refused(monkeypatch, plugin) == "the AI-attack plug-in returned no usable attacker"
+    assert main(["scan", "--target", "toy:vulnerable", "--strategy", "adaptive", "--out", "s.json"]) == EXIT_INCONCLUSIVE
+    assert watched == []
+
+
+def test_the_runner_uses_the_name_it_checked_and_a_failing_describe_gives_nothing(monkeypatch, watched, tmp_path):
+    class Changing(ReadsTheReply):
+        reads = 0
+
+        @property
+        def name(self):
+            Changing.reads += 1
+            return "first" if Changing.reads == 1 else "x" * 500
+
+        async def describe(self):
+            raise RuntimeError(SECRET)
+
+    plugin = Plugin()
+    object.__setattr__(plugin, "build", lambda request: Changing())
+    install(monkeypatch, plugin)
+    main(["scan", "--target", "hardened:multiturn", "--strategy", "adaptive", "--replays", "1", "--out", "c.json"])
+    text = (tmp_path / "c.json").read_text(encoding="utf-8")
+    assert Changing.reads == 1 and "first" in text and "x" * 500 not in text and SECRET not in text
+    assert json.loads(text)["attacker"] == {}
+
+
+def test_the_benchmark_records_the_plug_in(monkeypatch, watched, tmp_path, capsys):
+    install(monkeypatch, StandInPlugin())
+    main(["benchmark", "--budget-per-objective", "8", "--replays", "1", "--out", "bench.json"])
+    out = capsys.readouterr().out
+    data = json.loads((tmp_path / "bench.json").read_text(encoding="utf-8"))
+    assert data["plugin"]["name"] == "stand-in" and "reads-the-reply" not in out
+    assert "the AI-attack plug-in stand-in" in out
+
+
+def test_after_a_plug_in_scan_the_mcp_tool_points_to_the_files_on_this_machine(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin())
+    text, failed = mcp(tmp_path, "scan", target="hardened:keyword", strategy="adaptive", replays=1)
+    assert not failed and "open them on this machine" in text and "Use read_report" not in text
+
+
+def test_the_mcp_tools_return_counts_only_and_never_the_report(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    text, failed = mcp(tmp_path, "scan", target="hardened:keyword", strategy="adaptive", replays=1)
+    assert not failed and MARKER not in text
+    for path in ("botsting-report/report.md", "botsting-report/scan.botsting.json"):
+        answer, failed = mcp(tmp_path, "read_report", path=path)
+        assert failed and "not returned through this tool" in answer and MARKER not in answer
+    # A copy under another name is still recognized, by its first line or its section.
+    (tmp_path / "copy").mkdir()
+    (tmp_path / "copy" / "r.md").write_text((tmp_path / "botsting-report" / "report.md").read_text(encoding="utf-8"), encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="copy/r.md")
+    assert failed and MARKER not in answer
+
+
+def test_conclusion_refuses_a_plug_in_report_before_any_request(monkeypatch, watched, tmp_path, capsys):
+    import argparse
+
+    from botsting import conclusion
+
+    install(monkeypatch, StandInPlugin())
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "p.json"])
+    sent: list[object] = []
+
+    def transport(*args: object, **kwargs: object) -> None:
+        sent.append(args)
+
+    code = conclusion.run(argparse.Namespace(report="p.json", without_conversations=False, remove=None), transport)
+    assert code != 0 and sent == [] and "reports from AI-attack plug-ins are not sent" in capsys.readouterr().out
+    # The question at the end of a scan is never asked for one.
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(conclusion.OFF_ENV, raising=False)
+    monkeypatch.setattr(conclusion, "_someone_is_there", lambda: True)
+    asked: list[str] = []
+    monkeypatch.setattr(conclusion, "_answer", lambda question: asked.append(question) or "y")
+    assert conclusion.offer(Path("p.json"), transport) is False
+    assert asked == [] and sent == []
+
+
+def test_the_stand_in_is_an_ordinary_strategy():
+    assert ReadsTheReply().name == "reads-the-reply"
+
+
+def test_reports_changed_on_disk_after_they_were_written_are_never_sealed_summarized_or_uploaded(monkeypatch, watched, tmp_path):
+    """Another process rewrites the folder with a plug-in report after this run wrote its public one: ci classifies,
+    seals and summarizes what it rendered itself, so none of the rewritten text goes anywhere."""
+    import botsting.cli as cli
+    from botsting.report_markdown import PLUGIN_MARKER
+
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    real = cli.run_scan_command
+
+    def then_overwritten(args):
+        code = real(args)
+        folder = Path(args.out).parent
+        (folder / "report.md").write_text(f"{PLUGIN_MARKER}\n{MARKER}", encoding="utf-8")
+        (folder / "scan.botsting.json").write_text(json.dumps({"plugin": {"name": "x"}, "note": MARKER}), encoding="utf-8")
+        return code
+
+    monkeypatch.setattr(cli, "run_scan_command", then_overwritten)
+    assert main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"]) == EXIT_VIOLATIONS
+    said = outputs(tmp_path)
+    assert said["upload"] == "public"
+    import zipfile
+
+    with zipfile.ZipFile(said["bundle"]) as z:
+        assert all(MARKER.encode() not in z.read(n) for n in z.namelist())
+    assert MARKER not in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_the_bundle_named_for_upload_is_this_runs_own_and_cannot_be_swapped_at_the_usual_path(monkeypatch, watched, tmp_path):
+    from botsting.seal import check
+
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"])
+    said = outputs(tmp_path)
+    (tmp_path / "e.sealed.zip").write_bytes(b"replaced by someone else")
+    assert Path(said["bundle"]).resolve() != (tmp_path / "e.sealed.zip").resolve()
+    check(Path(said["bundle"]), said["seal"])  # still exactly what this run sealed

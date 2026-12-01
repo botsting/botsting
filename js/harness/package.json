@@ -1,0 +1,36 @@
+{
+  "name": "botsting-harness",
+  "version": "0.1.0",
+  "description": "The BotSting drop-in test harness for JavaScript bots: plant fake secrets, record risky tool calls, never run them during a test.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/botsting/botsting.git",
+    "directory": "js/harness"
+  },
+  "keywords": [
+    "botsting",
+    "security",
+    "testing",
+    "llm",
+    "canary"
+  ]
+}
