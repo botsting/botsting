@@ -59,8 +59,12 @@ def from_ai_attacker(data: Any) -> bool:
         for result in _items(run.get("results")):
             prints = result.get("partialFingerprints") if isinstance(result, dict) else None
             key = prints.get("botsting/v1") if isinstance(prints, dict) else None
-            if isinstance(key, str) and _adaptive_id(key.split(":", 1)[-1]):
-                return True
+            props = result.get("properties") if isinstance(result, dict) else None
+            slot = props.get("slot") if isinstance(props, dict) else None
+            if isinstance(key, str):
+                attack = key[len(slot) + 1 :] if isinstance(slot, str) and key.startswith(slot + ":") else key.split(":", 1)[-1]
+                if _adaptive_id(attack) or ":adaptive-" in key:
+                    return True
     return False
 
 

@@ -102,6 +102,11 @@ def _claim(directory: Path) -> Path | None:
     return marker
 
 
+def _copy_into(source: Path, file: object) -> None:
+    with source.open("rb") as read:
+        shutil.copyfileobj(read, file)  # type: ignore[arg-type]
+
+
 def _seal_texts(texts: dict[str, str]) -> tuple[str, Path]:
     """Seal exactly these texts, written as the reports were, from a new private folder only this run knows, into a
     bundle in that folder. Returns the seal and the bundle's path, which no other run can have."""
@@ -161,10 +166,10 @@ def _ci(args: argparse.Namespace) -> int:
             print(f"error: the evidence was not sealed: {error}", file=sys.stderr)
     if value:
         try:
-            from botsting.reporting import replace_file
+            from botsting.reporting import replace_file_with
 
             # For people; the job uses the run's own bundle. Never written through what is at that path.
-            replace_file(beside, bundle.read_bytes(), private=plugin)
+            replace_file_with(beside, lambda file: _copy_into(bundle, file), private=plugin)
             print(f"Evidence bundle: {beside}")
         except OSError as error:
             print(f"note: the bundle was not copied to {beside}: {error}; it is at {bundle}", file=sys.stderr)

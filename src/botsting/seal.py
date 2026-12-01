@@ -111,6 +111,8 @@ def seal(run_dir: Path, out: Path) -> str:
     if out.resolve().is_relative_to(run_dir.resolve()):
         raise SealError("write the bundle outside the run directory, or it would seal itself")
     entries = _collect(run_dir)
+    if sum(path.stat().st_size for _, path in entries) > MAX_TOTAL_BYTES:
+        raise SealError("the run directory is larger than 2 GB")
     files: list[dict[str, Any]] = []
     egress: dict[str, Any] | None = None
     total = 0
@@ -171,7 +173,7 @@ def _private_bytes(data: bytes, depth: int = 0) -> bool:
         return True
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as inner:
-            return any(_private_bytes(inner.read(name), depth + 1) for name in inner.namelist() if not name.endswith("/"))
+            return any(_private_bytes(inner.read(info), depth + 1) for info in inner.infolist() if not info.is_dir())
     except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
         return True
 

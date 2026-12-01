@@ -247,7 +247,7 @@ def _benchmark(args: argparse.Namespace) -> int:
     text = render_benchmark_markdown(report)
     print(text, end="")
     if args.out:
-        write_file(Path(args.out), json.dumps(report.to_dict(), indent=2))
+        write_file(Path(args.out), json.dumps(report.to_dict(), indent=2), private=bool(report.plugin))
         print(f"Benchmark JSON: {args.out}")
     return EXIT_NO_VERIFIED if report.passed else EXIT_VIOLATIONS
 

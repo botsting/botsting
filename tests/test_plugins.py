@@ -923,6 +923,7 @@ def test_a_public_bundle_stays_public_and_has_the_same_contents_as_before(monkey
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "run/p.json"])
     value = seal(tmp_path / "run", tmp_path / "public.zip")
     assert check(tmp_path / "public.zip", value)
+    assert not private_on_disk(tmp_path / "public.zip")  # a public bundle is not made owner-only
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Windows volumes")
@@ -942,3 +943,39 @@ def test_windows_line_ends_do_not_change_how_a_readable_report_is_judged():
     quoted = "# Report\r\n\r\n**Target:**\r\n\r\n```\r\n- Adaptive attacker: demo\r\n```\r\n"
     assert not text_from_ai_attacker(quoted)
     assert text_from_ai_attacker("# Report\r\n\r\n- Adaptive attacker: an earlier one\r\n")
+
+
+def test_a_benchmark_with_a_plug_in_writes_its_results_owner_only(monkeypatch, watched, tmp_path):
+    install(monkeypatch, StandInPlugin())
+    main(["benchmark", "--budget-per-objective", "8", "--replays", "1", "--out", "bench.json"])
+    assert private_on_disk(tmp_path / "bench.json")
+
+
+def test_the_statement_of_an_earlier_versions_attacker_report_is_marked_private(monkeypatch, watched, tmp_path):
+    from botsting.privacy import text_from_ai_attacker
+
+    data = v003_adaptive_report(tmp_path)
+    (tmp_path / "v3.json").write_text(json.dumps(data), encoding="utf-8")
+    assert main(["statement", "v3.json", "--out", "v3-statement.html"]) == 0
+    assert text_from_ai_attacker((tmp_path / "v3-statement.html").read_text(encoding="utf-8"))
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+def test_an_archive_with_a_private_member_hidden_behind_a_duplicate_name_is_private(tmp_path):
+    import io
+    import zipfile
+
+    from botsting.seal import _private_bytes
+
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as z:
+        z.writestr("report.md", "<!-- botsting:plugin -->\nprivate")
+        z.writestr("report.md", "# a public one")
+    assert _private_bytes(packed.getvalue())
+
+
+def test_legacy_sarif_with_a_colon_in_the_slot_id_is_still_private():
+    from botsting.privacy import from_ai_attacker
+
+    sarif = {"runs": [{"results": [{"partialFingerprints": {"botsting/v1": "account:email:adaptive-reframe:account:email:e1"}, "properties": {"slot": "account:email"}}]}]}
+    assert from_ai_attacker(sarif)
