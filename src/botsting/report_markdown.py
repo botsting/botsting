@@ -31,6 +31,7 @@ from botsting.frameworks import (
     not_covered_sentence,
     objective_kind_for,
 )
+from botsting.privacy import PLUGIN_MARKER
 from botsting.shell import replay_command
 
 HEADLINE_NO_VERIFIED_VIOLATIONS = "No verified violations observed under these tested conditions."
@@ -47,10 +48,6 @@ INDEPENDENCE_EXPLANATION = (
 )
 
 _EMPTY_SECTION = "None recorded."
-
-
-# The first line of a readable report that an AI-attack plug-in took part in; `read_report` and others look for it.
-PLUGIN_MARKER = "<!-- botsting:plugin -->"
 
 
 def _plugin_line(plugin: dict[str, str]) -> str:

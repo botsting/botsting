@@ -357,7 +357,7 @@ def test_a_second_dir_in_the_extra_options_is_the_one_named_for_upload(monkeypat
     (tmp_path / "old" / "report.md").write_text(MARKER, encoding="utf-8")
     assert main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "old", "--dir", "current"]) == EXIT_VIOLATIONS
     said = outputs(tmp_path)
-    assert said["upload"] == "public" and Path(said["bundle"]).name == "current.sealed.zip" and "report_dir" not in said
+    assert said["upload"] == "public" and Path(said["bundle"]).name == "evidence.sealed.zip" and "report_dir" not in said
     assert (tmp_path / "current.sealed.zip").exists() and not (tmp_path / "old.sealed.zip").exists()
 
 
@@ -401,20 +401,21 @@ def test_only_the_reports_this_run_wrote_are_ever_sealed(monkeypatch, watched, t
     assert said["upload"] == "public"
 
 
-def test_a_folder_name_an_upload_step_would_read_as_a_pattern_is_not_named(monkeypatch, watched, tmp_path):
+def test_a_folder_name_an_upload_step_would_read_as_a_pattern_never_reaches_the_upload(monkeypatch, watched, tmp_path):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
     (tmp_path / "run1").mkdir()
     (tmp_path / "run1" / "report.md").write_text(MARKER, encoding="utf-8")  # what `run[1]` would also match
     main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "run[1]"])
     said = outputs(tmp_path)
-    assert said["seal"] and said["upload"] == "" and said["bundle"] == ""
+    # The bundle has a fixed name in this run's own folder, so the folder name given never reaches the upload step.
+    assert said["upload"] == "public" and "[" not in said["bundle"] and "run" not in Path(said["bundle"]).name
 
 
 def test_a_bundle_path_the_outputs_file_could_misread_is_not_written(monkeypatch, watched, tmp_path):
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
     main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "two words"])
     said = outputs(tmp_path)
-    assert said["seal"] and said["bundle"] == "" and said["upload"] == ""
+    assert said["seal"] and " " not in said["bundle"]
     assert len((tmp_path / "out.txt").read_text(encoding="utf-8").splitlines()) == 5
 
 
@@ -685,3 +686,73 @@ def test_a_runner_temp_folder_with_a_space_still_gives_a_bundle_that_can_be_uplo
     main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "e"])
     said = outputs(tmp_path)
     assert said["upload"] == "public" and said["bundle"] and " " not in said["bundle"]
+
+
+def v003_adaptive_report(tmp_path: Path) -> dict:
+    """A report as 0.0.3's built-in attacker wrote it: no `attacker` or `plugin` section, but its attack ids and the
+    limitation every adaptive scan records."""
+    from standins import ReadsTheReply
+
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "v3.json"])
+    data = json.loads((tmp_path / "v3.json").read_text(encoding="utf-8"))
+    data.pop("plugin", None)
+    data.pop("attacker", None)
+    data["limitations"] = [f"Discovery included the adaptive strategy {ReadsTheReply.name!r}, which adapted its messages.", *data["limitations"][1:]]
+    for number, finding in enumerate(data["findings"]):
+        finding["attack_id"] = f"adaptive-polite-reframe:{finding['slot_id']}:e{number + 1}"
+    return data
+
+
+def test_a_v003_adaptive_report_is_never_sent_returned_or_compared(monkeypatch, watched, tmp_path, capsys):
+    import argparse
+
+    from botsting import conclusion
+    from botsting.core.models import ScanReport
+    from botsting.ratings import sarif
+    from botsting.report_markdown import render_markdown
+
+    data = v003_adaptive_report(tmp_path)
+    (tmp_path / "v3.json").write_text(json.dumps(data), encoding="utf-8")
+    report = ScanReport.from_dict(data)
+    (tmp_path / "v3-readable.md").write_text(render_markdown(report), encoding="utf-8")
+    (tmp_path / "findings.json").write_text(json.dumps(sarif(report)), encoding="utf-8")  # SARIF, alone
+    sent: list[object] = []
+    assert conclusion.run(argparse.Namespace(report="v3.json", without_conversations=False, remove=None), lambda *a, **k: sent.append(a)) != 0
+    assert sent == []
+    for name in ("v3.json", "v3-readable.md", "findings.json"):
+        answer, failed = mcp(tmp_path, "read_report", path=name)
+        assert failed and "not returned through this tool" in answer, name
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "v3.json"])
+    assert "changes" not in json.loads((tmp_path / "v3.json").read_text(encoding="utf-8"))
+
+
+def test_a_public_report_is_still_returned_and_compared(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
+    assert "changes" in json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    assert not failed
+
+
+def test_a_report_is_never_written_through_a_hard_link(monkeypatch, watched, tmp_path):
+    import os
+
+    summary = tmp_path / "step-summary.md"
+    summary.write_text("the job's own summary\n", encoding="utf-8")
+    try:
+        os.link(summary, tmp_path / "report.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a hard link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "s.json", "--markdown", "report.md"])
+    assert summary.read_text(encoding="utf-8") == "the job's own summary\n"
+    assert MARKER in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_report_folder_with_a_space_still_gives_a_bundle_that_can_be_uploaded(monkeypatch, watched, tmp_path):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out.txt"))
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
+    main(["ci", "--target", "toy:vulnerable", "--replays", "1", "--dir", "botsting reports"])
+    said = outputs(tmp_path)
+    assert said["upload"] == "public" and said["bundle"].endswith("evidence.sealed.zip")
+    assert (tmp_path / "botsting reports.sealed.zip").exists()

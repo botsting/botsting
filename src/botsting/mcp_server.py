@@ -471,25 +471,9 @@ _NOT_RETURNED = "reports from AI-attack plug-ins are not returned through this t
 
 
 def _plugin_text(path: Path, text: str) -> bool:
-    from botsting.report_markdown import PLUGIN_MARKER
+    from botsting.privacy import text_from_ai_attacker
 
-    # Judged by what the file holds, whatever it is called: the marker the readable, browser and statement pages
-    # carry, or the provenance the JSON report and SARIF carry.
-    if PLUGIN_MARKER in text:
-        return True
-    # Readable and browser reports from an earlier version's built-in AI attacker name it on this line.
-    if "Adaptive attacker: " in text or "<dt>Adaptive attacker</dt>" in text:
-        return True
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return False
-    if not isinstance(data, dict):
-        return False
-    if data.get("plugin") or data.get("attacker"):
-        return True
-    runs = data.get("runs")  # SARIF
-    return isinstance(runs, list) and any(isinstance(r, dict) and isinstance(r.get("properties"), dict) and r["properties"].get("botstingPlugin") for r in runs)
+    return text_from_ai_attacker(text)  # judged by what the file holds, whatever it is called
 
 
 def _from_a_plugin(path: Path) -> bool:

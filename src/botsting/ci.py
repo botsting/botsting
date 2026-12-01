@@ -108,12 +108,12 @@ def _seal_texts(texts: dict[str, str], name: str) -> tuple[str, Path]:
     from botsting.reporting import write_file
 
     bases = [os.environ.get("RUNNER_TEMP"), tempfile.gettempdir(), os.getcwd()]
-    base = next((b for b in bases if b and _PLAIN_PATH.fullmatch(str(Path(b) / f"{name}.sealed.zip").replace(os.sep, "/"))), None)
+    base = next((b for b in bases if b and _PLAIN_PATH.fullmatch(str(Path(b) / "botsting-ci-x" / "evidence.sealed.zip").replace(os.sep, "/"))), None)
     private = Path(tempfile.mkdtemp(prefix="botsting-ci-", dir=base))
     run = private / "run"
     for file_name, text in texts.items():
         write_file(run / file_name, text)
-    bundle = private / f"{name}.sealed.zip"
+    bundle = private / "evidence.sealed.zip"  # a fixed name: the folder is what makes it this run's
     value = seal(run, bundle)
     shutil.rmtree(run, ignore_errors=True)
     return value, bundle
