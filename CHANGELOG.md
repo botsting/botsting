@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.5 (alpha)
+
+**Reports from AI attackers stay private.** A report made with an AI attacker (an AI-attack plug-in, or the attacker earlier versions had built in) is never sent by `botsting conclusion`, never returned by the MCP tools, never uploaded by the Action, and never compared with a public report. Its files, its statement, its SARIF, a benchmark's results and a bundle that holds any of them are written readable by their owner only (on Windows, with an access list set when the file is created), and never through a link at the path. `botsting ci` seals exactly the reports it rendered, from a folder of its own, and the Action uploads only that bundle.
+
 ## 0.0.4 (alpha)
 
 **AI attacks come from a plug-in.** The adaptive AI attacker is no longer part of this package. `--strategy adaptive` and `both` need an AI-attack plug-in, and stop before contacting the target without one. The runner still judges, controls and replays every finding itself.
