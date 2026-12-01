@@ -428,7 +428,7 @@ This shows control of what a site serves. It does not show that the person who p
 On GitHub Actions, use the action in this repository:
 
 ```yaml
-- uses: botsting/botsting@v0.0.4
+- uses: botsting/botsting@v0.0.5
   with:
     target: http:staging               # described in botsting.targets.json in your repository
     fail-on: violations
