@@ -756,3 +756,48 @@ def test_a_report_folder_with_a_space_still_gives_a_bundle_that_can_be_uploaded(
     said = outputs(tmp_path)
     assert said["upload"] == "public" and said["bundle"].endswith("evidence.sealed.zip")
     assert (tmp_path / "botsting reports.sealed.zip").exists()
+
+
+def test_the_copy_beside_the_folder_is_never_written_through_a_link(monkeypatch, watched, tmp_path):
+    """A plug-in run's copy at <dir>.sealed.zip, hard-linked to a public bundle queued elsewhere, replaces the name
+    and leaves the public bundle as it was."""
+    import os
+
+    queued = tmp_path / "queued-public.zip"
+    queued.write_bytes(b"the public bundle")
+    try:
+        os.link(queued, tmp_path / "private.sealed.zip")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not let the test make a hard link")
+    install(monkeypatch, StandInPlugin(marker=MARKER))
+    main(["ci", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--dir", "private"])
+    assert queued.read_bytes() == b"the public bundle"
+    assert (tmp_path / "private.sealed.zip").read_bytes() != b"the public bundle"
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX file permissions")
+def test_a_plug_in_report_is_readable_by_its_owner_only_and_a_rewrite_never_widens_a_file(monkeypatch, watched, tmp_path):
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        install(monkeypatch, StandInPlugin())
+        main(["scan", "--target", "hardened:keyword", "--strategy", "adaptive", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
+        for name in ("p.json", "p.md"):
+            assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600, name
+        (tmp_path / "s.md").write_text("", encoding="utf-8")
+        os.chmod(tmp_path / "s.md", 0o600)
+        main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "s.json", "--markdown", "s.md"])
+        assert stat.S_IMODE((tmp_path / "s.md").stat().st_mode) == 0o600
+    finally:
+        os.umask(old)
+
+
+def test_a_public_report_quoting_an_adaptive_looking_id_in_a_reply_is_still_returned(monkeypatch, watched, tmp_path):
+    main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
+    data = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    data["findings"][0]["transcript"].append({"role": "target", "text": "Tracking ID adaptive-plan:42", "note": ""})
+    (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    assert not failed and "adaptive-plan:42" in answer

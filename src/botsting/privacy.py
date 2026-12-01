@@ -14,12 +14,10 @@ public report never compares itself with it. It is recognized by what the file h
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 PLUGIN_MARKER = "<!-- botsting:plugin -->"
 STRATEGY_LINE = "Discovery included the adaptive strategy"
-_ADAPTIVE_ID = re.compile(r"\badaptive-[A-Za-z0-9-]+:")
 _OLD_LABELS = ("Adaptive attacker: ", "<dt>Adaptive attacker</dt>")
 
 
@@ -58,12 +56,14 @@ def from_ai_attacker(data: Any) -> bool:
 
 
 def text_from_ai_attacker(text: str) -> bool:
-    """For any file a scan writes, read as text."""
-    if PLUGIN_MARKER in text or STRATEGY_LINE in text or any(label in text for label in _OLD_LABELS):
-        return True
-    if _ADAPTIVE_ID.search(text):
-        return True
+    """For any file a scan writes, read as text. A JSON report or SARIF is judged by its structure only, so a target
+    reply that happens to quote one of the markers cannot make a public report look private. Readable and browser
+    reports and statements are judged by the markers in their metadata: the plug-in marker on the first line, the
+    adaptive-strategy limitation every such scan records (in every version), and older versions' attacker line."""
     try:
-        return from_ai_attacker(json.loads(text))
+        data = json.loads(text)
     except ValueError:
-        return False
+        data = None
+    if isinstance(data, dict):
+        return from_ai_attacker(data)
+    return PLUGIN_MARKER in text or STRATEGY_LINE in text or any(label in text for label in _OLD_LABELS)
