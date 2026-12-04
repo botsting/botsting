@@ -4,7 +4,8 @@ No test here opens a connection. The first part needs no event loop. The second 
 runs one, with requests going to an httpx.MockTransport or to a WSGI app in this process; what
 it checks is the request the scanner hands to its HTTP library: the address it will connect to,
 the Host header, and the name given for the TLS handshake. The handshake itself (that the
-certificate is checked against that name) is the HTTP library's part and is not run here.
+certificate is checked against that name) is the HTTP library's part and is not run here:
+tests/test_connect_to_tls.py does that, with a real server, where sockets may be opened.
 """
 
 import asyncio
