@@ -7,8 +7,11 @@
 
 Recording the same permission again (most often with more `--tool` names) makes a new token,
 which the site would then have to serve. `--token-file PATH` records it with the token in that
-file instead, so the site changes nothing. The token comes from a file and never from the command
-line, and must be exactly what this command makes (`check_token` in core/authorization.py).
+file instead, so the site changes nothing. It only keeps a token: the store must already hold an
+authorization for the same origin with that same token, or the command refuses. A token from
+anywhere else is never taken in, because a token is public while a site serves it. The token
+comes from a file and never from the command line, and must be exactly what this command makes
+(`check_token` in core/authorization.py).
 
 Exit codes: 0 done, 2 refused or failed.
 """
@@ -16,6 +19,7 @@ Exit codes: 0 done, 2 refused or failed.
 from __future__ import annotations
 
 import argparse
+import hmac
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +35,7 @@ from botsting.core.authorization import (
     check_proof,
     check_token,
     new_authorization,
+    normalize_origin,
 )
 from botsting.core.connect_to import for_origin
 from botsting.exits import EXIT_FAILED, EXIT_OK
@@ -74,9 +79,10 @@ def register(commands: argparse._SubParsersAction) -> None:  # type: ignore[type
     parser.add_argument(
         "--token-file", metavar="PATH",
         help=(
-            "record the authorization with the token in this file instead of a new one, so a site that already "
-            "serves it needs no change (for recording the same permission again, for example with more tools). "
-            "The file holds the token alone; there is no option that takes the token itself"
+            "record the authorization again with the token it already has, so a site that serves it needs no "
+            "change (for the same permission with more tools or new dates). Accepted only when the store already "
+            "holds an authorization for this origin with the token in this file; a token from anywhere else is "
+            "refused. The file holds the token alone; there is no option that takes the token itself"
         ),
     )  # fmt: skip
     # Named so that it is refused in words, and so that `--token` is never read as short for --token-file.
@@ -127,12 +133,31 @@ def read_token_file(path: str) -> str:
         raise ValueError(f"{alone}: {exc}") from exc
 
 
+def kept_token(store: AuthorizationStore, origin: str, path: str) -> str:
+    """The token in the file at `path`, if `store` already holds it for this very origin. ValueError if not.
+
+    `--token-file` records again a permission this store issued: a longer tool list, new dates. It never
+    takes in a token the store did not make. A token is public while a site serves it, so a token copied
+    from a site's challenge file would otherwise give anyone who can read that file a record that verifies.
+    The earlier record may have expired; it is the token that has to be the same."""
+    token = read_token_file(path)
+    earlier = store.find(origin)
+    if earlier is None or not hmac.compare_digest(earlier.token.encode("utf-8"), token.encode("utf-8")):
+        raise ValueError(
+            f"--token-file only keeps a token this store already holds for the same origin, and {store.path} holds no "
+            f"authorization for {normalize_origin(origin)} with the token in {path}. A token from anywhere else "
+            "(a site's challenge file, another store, another origin's record) is never taken in. "
+            "Run `botsting authorize` without --token-file to get a new token"
+        )
+    return token
+
+
 def _create(store: AuthorizationStore, args: argparse.Namespace) -> int:
     missing = [flag for flag, value in (("origin", args.origin), ("--by", args.by), ("--scope", args.scope), ("--environment", args.environment)) if not value]
     if missing:
         print(f"error: also give {', '.join(missing)}", file=sys.stderr)
         return EXIT_FAILED
-    token = read_token_file(args.token_file) if args.token_file is not None else None
+    token = kept_token(store, args.origin, args.token_file) if args.token_file is not None else None
     authorization = new_authorization(
         args.origin, args.by, args.scope, args.environment, args.days,
         allowed_tools=[*args.tool, *args.live_tool], agent_id=args.agent, tenant=args.tenant,
@@ -160,7 +185,7 @@ def _create(store: AuthorizationStore, args: argparse.Namespace) -> int:
     print(f"  {authorization.challenge_line()}")
     print()
     if token is not None:
-        print("That is the token from the file given, not a new one: a site that already serves it needs no change.")
+        print("That is the token this origin's record already had, kept: a site that already serves it needs no change.")
     print(f"Then run: botsting authorize --verify {authorization.origin}")
     print(f"Keep it there while you scan: it is checked again each time a scan starts. Store: {store.path}")
     return EXIT_OK

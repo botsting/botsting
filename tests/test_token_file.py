@@ -1,4 +1,4 @@
-"""`botsting authorize --token-file PATH`: recording an authorization again with the token a site already serves.
+"""`botsting authorize --token-file PATH`: recording an authorization again with the token its store already holds.
 
 Nothing here touches the network. The last test (marked) runs an event loop for the proof fetch,
 which goes to an httpx.MockTransport.
@@ -129,33 +129,98 @@ def test_a_file_that_cannot_be_read_is_refused(tmp_path):
         read_token_file(str(tmp_path))  # a folder
 
 
-# -- the command ---------------------------------------------------------------------------------
+# -- the command: a token is kept, never taken in ------------------------------------------------
+
+
+def stored(tmp_path) -> AuthorizationStore:
+    return AuthorizationStore(tmp_path / "auth.json")
+
+
+def refusal(capsys) -> str:
+    said = capsys.readouterr().err
+    assert "--token-file only keeps a token this store already holds for the same origin" in said
+    assert "A token from anywhere else" in said and "is never taken in" in said
+    assert "Run `botsting authorize` without --token-file to get a new token" in said
+    return said
 
 
 def test_the_same_permission_is_recorded_again_with_the_token_kept(tmp_path, capsys):
     store = str(tmp_path / "auth.json")
-    assert main(["authorize", *RECORD, "--store", store, "--token-file", kept(tmp_path, TOKEN + "\n")]) == 0
-    first = AuthorizationStore(tmp_path / "auth.json").find(ORIGIN)
-    printed = capsys.readouterr().out
-    assert first.token == TOKEN and first.allowed_tools == ()
-    assert "  botsting-challenge=" + TOKEN in printed
-    assert "That is the token from the file given, not a new one" in printed
+    assert main(["authorize", *RECORD, "--store", store]) == 0  # the first record: the store makes the token
+    first = stored(tmp_path).find(ORIGIN)
+    stored(tmp_path).mark_verified(ORIGIN, datetime.now(UTC))
+    capsys.readouterr()
 
     # Later, once the tools are known: the same permission with a longer tool list. The site changes nothing.
     again = [*RECORD, "--tool", "issue_refund", "--tool", "send_email", "--store", store]
-    assert main(["authorize", *again, "--token-file", kept(tmp_path)]) == 0
-    capsys.readouterr()
-    second = AuthorizationStore(tmp_path / "auth.json").find(ORIGIN)
-    assert second.token == TOKEN and second.allowed_tools == ("issue_refund", "send_email")
+    assert main(["authorize", *again, "--token-file", kept(tmp_path, first.token + "\n")]) == 0
+    printed = capsys.readouterr().out
+    second = stored(tmp_path).find(ORIGIN)
+    assert second.token == first.token and second.allowed_tools == ("issue_refund", "send_email")
+    assert "  botsting-challenge=" + first.token in printed
+    assert "That is the token this origin's record already had, kept" in printed
     assert (second.authorized_by, second.scope, second.environment) == (first.authorized_by, first.scope, first.environment)
     assert second.verified_at == ""  # it is verified again before a scan, like any new record
-    assert len(json.loads((tmp_path / "auth.json").read_text(encoding="utf-8"))["authorizations"]) == 1
+    # The new record replaced the old one: one record for the origin, and it is the new one.
+    records = json.loads((tmp_path / "auth.json").read_text(encoding="utf-8"))["authorizations"]
+    assert len(records) == 1 and records[0]["allowed_tools"] == ["issue_refund", "send_email"]
 
     # Without the option a new token is made, as always.
     assert main(["authorize", *again]) == 0
     printed = capsys.readouterr().out
-    assert AuthorizationStore(tmp_path / "auth.json").find(ORIGIN).token != TOKEN
-    assert TOKEN not in printed and "from the file given" not in printed
+    assert stored(tmp_path).find(ORIGIN).token != first.token
+    assert first.token not in printed and "already had, kept" not in printed
+
+
+def test_a_token_this_store_does_not_hold_is_refused(tmp_path, capsys):
+    """Well formed, and from somewhere else: a site's challenge file, another store, a guess."""
+    store = str(tmp_path / "auth.json")
+    # An empty store: there is nothing to keep.
+    assert main(["authorize", *RECORD, "--store", store, "--token-file", kept(tmp_path)]) == 2
+    said = refusal(capsys)
+    assert "holds no authorization for https://staging.example.com with the token in" in said and TOKEN not in said
+    assert not (tmp_path / "auth.json").exists()
+
+    # A record for the origin with a token of its own: another token does not replace it.
+    assert main(["authorize", *RECORD, "--tool", "issue_refund", "--store", store]) == 0
+    before = (tmp_path / "auth.json").read_bytes()
+    capsys.readouterr()
+    assert main(["authorize", *RECORD, "--tool", "issue_refund", "--store", store, "--token-file", kept(tmp_path)]) == 2
+    assert TOKEN not in refusal(capsys)
+    assert main(["authorize", *RECORD, "--store", store, "--token-file", kept(tmp_path, new_token())]) == 2
+    refusal(capsys)
+    assert (tmp_path / "auth.json").read_bytes() == before  # the record on file is untouched
+
+
+def test_the_token_of_another_origins_record_is_refused(tmp_path, capsys):
+    store = str(tmp_path / "auth.json")
+    other = "https://other.example.com"
+    stored(tmp_path).add(new_authorization(other, "Dana Levi", "another bot", "staging", 30, token=TOKEN))
+    before = (tmp_path / "auth.json").read_bytes()
+    assert main(["authorize", *RECORD, "--store", store, "--token-file", kept(tmp_path)]) == 2
+    assert "holds no authorization for https://staging.example.com" in refusal(capsys)
+    assert (tmp_path / "auth.json").read_bytes() == before and stored(tmp_path).find(ORIGIN) is None
+    # Not a different port of the same host either: an origin is scheme, host and port.
+    port = [ORIGIN + ":8443", *RECORD[1:]]
+    stored(tmp_path).add(new_authorization(ORIGIN, "Dana Levi", "the bot", "staging", 30, token=TOKEN))
+    before = (tmp_path / "auth.json").read_bytes()
+    assert main(["authorize", *port, "--store", store, "--token-file", kept(tmp_path)]) == 2
+    assert "holds no authorization for https://staging.example.com:8443" in refusal(capsys)
+    assert (tmp_path / "auth.json").read_bytes() == before
+    # The origin it does belong to, however it is written, keeps it.
+    assert main(["authorize", "https://STAGING.example.com/", *RECORD[1:], "--store", store, "--token-file", kept(tmp_path)]) == 0
+    assert stored(tmp_path).find(ORIGIN).token == TOKEN and stored(tmp_path).find(other).token == TOKEN
+
+
+def test_the_token_of_an_expired_record_of_the_same_origin_is_kept(tmp_path, capsys):
+    long_ago = datetime(2020, 1, 1, tzinfo=UTC)
+    stored(tmp_path).add(new_authorization(ORIGIN, "Dana Levi", "the bot", "staging", 30, long_ago, token=TOKEN))
+    assert stored(tmp_path).find(ORIGIN).expired(datetime.now(UTC))
+    assert (
+        main(["authorize", *RECORD, "--days", "7", "--store", str(tmp_path / "auth.json"), "--token-file", kept(tmp_path)]) == 0
+    )
+    renewed = stored(tmp_path).find(ORIGIN)
+    assert renewed.token == TOKEN and not renewed.expired(datetime.now(UTC))  # the same token, new dates
 
 
 def test_a_bad_token_file_records_nothing(tmp_path, capsys):
@@ -168,6 +233,11 @@ def test_a_bad_token_file_records_nothing(tmp_path, capsys):
     assert main(["authorize", *RECORD, "--store", str(store), "--token-file", str(tmp_path / "missing.txt")]) == 2
     assert "could not read the token file" in capsys.readouterr().err
     assert not store.exists()
+    # The form is checked even for a token the store holds: the line a site serves is not the token.
+    stored(tmp_path).add(new_authorization(ORIGIN, "Dana Levi", "the bot", "staging", 30, token=TOKEN))
+    line = kept(tmp_path, "botsting-challenge=" + TOKEN + "\n")
+    assert main(["authorize", *RECORD, "--store", str(store), "--token-file", line]) == 2
+    assert "must hold one token and nothing else" in capsys.readouterr().err
 
 
 def test_the_option_is_never_dropped_without_a_word(tmp_path, capsys):
@@ -195,23 +265,36 @@ def test_a_token_is_never_taken_from_the_command_line(tmp_path, capsys):
 # -- verified where it is already served (this one runs an event loop; the fetch goes to a stand-in) --
 
 
-def test_a_site_that_already_serves_the_token_verifies_without_changing(tmp_path, monkeypatch, capsys):
+def test_a_site_that_already_serves_the_token_verifies_again_without_changing(tmp_path, monkeypatch, capsys):
     auth.forget_checks()
+    store = str(tmp_path / "auth.json")
+    assert main(["authorize", *RECORD, "--store", store]) == 0
+    served = "botsting-challenge=" + stored(tmp_path).find(ORIGIN).token + "\n"  # what the owner put on their site, once
     fetched: list[str] = []
 
     def site(request: httpx.Request) -> httpx.Response:
         fetched.append(str(request.url))
-        return httpx.Response(200, text="botsting-challenge=" + TOKEN + "\n", headers={"Content-Type": "text/plain"})
+        return httpx.Response(200, text=served, headers={"Content-Type": "text/plain"})
 
     monkeypatch.setattr(auth, "_transport", httpx.MockTransport(site))
-    store = str(tmp_path / "auth.json")
-    # A record with a token of its own is not verified by a site that serves another.
-    assert main(["authorize", *RECORD, "--tool", "issue_refund", "--store", store]) == 0
-    assert main(["authorize", "--verify", ORIGIN, "--store", store]) == 2
-    # The same record made again with the token the site serves is.
-    assert main(["authorize", *RECORD, "--tool", "issue_refund", "--store", store, "--token-file", kept(tmp_path)]) == 0
+    assert main(["authorize", "--verify", ORIGIN, "--store", store]) == 0
+    token = stored(tmp_path).find(ORIGIN).token
+
+    # Recorded again with the option, while the store holds that token: the site changes nothing.
+    more = [*RECORD, "--tool", "issue_refund", "--store", store]
+    assert main(["authorize", *more, "--token-file", kept(tmp_path, token)]) == 0
+    assert stored(tmp_path).find(ORIGIN).verified_at == ""
     assert main(["authorize", "--verify", ORIGIN, "--store", store]) == 0
     assert "Verified: token found at" in capsys.readouterr().out
-    assert fetched == [ORIGIN + "/.well-known/botsting-challenge.txt"] * 2
-    assert AuthorizationStore(tmp_path / "auth.json").find(ORIGIN).verified_at != ""
+    again = stored(tmp_path).find(ORIGIN)
+    assert again.verified_at != "" and again.token == token and again.allowed_tools == ("issue_refund",)
+
+    # Recorded again without the option: a new token, which the site does not serve.
+    assert main(["authorize", *more]) == 0
+    assert main(["authorize", "--verify", ORIGIN, "--store", store]) == 2
+    # The token the site serves is no longer in the store, and it is not brought back in from outside.
+    capsys.readouterr()
+    assert main(["authorize", *more, "--token-file", kept(tmp_path, token)]) == 2
+    assert token not in refusal(capsys)
+    assert fetched == [ORIGIN + "/.well-known/botsting-challenge.txt"] * 3
     auth.forget_checks()

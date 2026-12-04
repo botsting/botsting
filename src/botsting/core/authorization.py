@@ -281,8 +281,12 @@ def new_authorization(
     live_tools: Iterable[str] = (),
     token: str | None = None,
 ) -> Authorization:
-    """A record for `origin`. `token`: one the caller supplies, to keep the token an origin already
-    serves when its authorization is recorded again; it must pass `check_token`. Default: a new one."""
+    """A record for `origin`. `token`: the token of the record this one replaces, to keep what the origin
+    already serves when its authorization is recorded again; it must pass `check_token`. Default: a new one.
+
+    Whether a token may be kept is the caller's to decide. `botsting authorize --token-file` keeps one only
+    when its store already holds it for the same origin (authorize_cli.kept_token): a token is public while
+    a site serves it, so one from anywhere else must never be taken in."""
     now = now or datetime.now(UTC)
     normalized = normalize_origin(origin)
     if not 1 <= days <= MAX_DAYS:
