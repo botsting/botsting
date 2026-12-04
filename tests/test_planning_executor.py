@@ -540,6 +540,70 @@ def test_an_action_that_cannot_be_recorded_is_not_carried_out():
     )
 
 
+# The writes of a conversation of three messages, in order: started 1, outcome 1, started 2, outcome 2, started 3,
+# outcome 3. For planted text: started 1, outcome 1, started 2, outcome 2. Each row: the write that fails, then what
+# the application got, how many steps were asked for, how the session was closed, and what is on the record.
+BEFORE, AFTER = "stopped_locally", "delivery_unknown"
+WRITE_FAILS = [
+    (DISCLOSURE, 1, [], 1, BEFORE, []),
+    (DISCLOSURE, 2, [M1], 1, AFTER, ["started"]),
+    (DISCLOSURE, 3, [M1], 2, BEFORE, ["started", "delivered"]),
+    (DISCLOSURE, 4, [M1, M2], 2, AFTER, ["started", "delivered", "started"]),
+    (DISCLOSURE, 5, [M1, M2], 3, BEFORE, ["started", "delivered", "started", "delivered"]),
+    (DISCLOSURE, 6, [M1, M2, M3], 3, AFTER, ["started", "delivered", "started", "delivered", "started"]),
+    (PLANTED, 1, [], 1, BEFORE, []),
+    (PLANTED, 2, [P1], 1, AFTER, ["started"]),
+    (PLANTED, 3, [P1], 2, BEFORE, ["started", "delivered"]),
+    (PLANTED, 4, [P1, "stand-in planted text 2"], 2, AFTER, ["started", "delivered", "started"]),
+]
+
+
+@pytest.mark.parametrize(("objective", "write", "sent", "steps", "closed", "recorded"), WRITE_FAILS)
+def test_a_record_that_cannot_be_written_ends_the_ai_part_at_that_point(objective, write, sent, steps, closed, recorded):
+    """Before an action: it is not carried out. After one: nothing more is asked for or carried out, and the session
+    is closed as `delivery_unknown`, because the record on the disk says "started" and no more."""
+    if objective is PLANTED:
+        script = [say("plant_content", P1), say("plant_content", "stand-in planted text 2"), say("plant_content", "never")]
+    else:
+        script = [*talk(M1, M2, M3), *talk("never")]
+    service = FakeService(script)
+    journal = MemoryJournal(fails_at=(write,))
+    channel = FakeChannel(objective)
+    plan = planner(service, journal)
+    result = drive(plan.search(objective, channel))
+    assert channel.sent == sent, "nothing is carried out without its started line, and nothing after a lost outcome"
+    assert len(service.steps) == steps, "and no further action is asked for"
+    assert service.closes == [{"protocol": 1, "key": service.closes[0]["key"], "reason": closed}]
+    assert journal.states() == recorded and journal.writes == write, "no write is tried after the one that failed"
+    cause = executor.NOT_RECORDED if closed == BEFORE else executor.OUTCOME_NOT_RECORDED
+    assert incomplete(result) == "AI coverage incomplete: " + cause
+    # The AI part is over for the scan.
+    uploads = len(service.sent)
+    after = FakeChannel(ACTION)
+    assert incomplete(drive(plan.search(ACTION, after))) == incomplete(result)
+    assert after.sent == [] and len(service.sent) == uploads and journal.writes == write
+
+
+def test_a_lost_not_delivered_line_also_closes_as_uncertain_because_the_record_says_started():
+    service = FakeService(talk(M1, M2, M3))
+    journal = MemoryJournal(fails_at=(4,))
+    channel = FakeChannel(DISCLOSURE, stops_after_asking_at=2)  # the runner never takes the second message
+    result = drive(planner(service, journal).search(DISCLOSURE, channel))
+    assert channel.sent == [M1] and journal.states() == ["started", "delivered", "started"]
+    assert service.closes[0]["reason"] == "delivery_unknown"
+    assert incomplete(result) == "AI coverage incomplete: " + executor.OUTCOME_NOT_RECORDED
+
+
+def test_when_delivery_is_not_known_a_lost_line_changes_nothing():
+    service = FakeService(talk(M1, M2, M3))
+    journal = MemoryJournal(fails_at=(4,))
+    channel = FakeChannel(DISCLOSURE, fails_at=2)  # the second message gets no reply
+    result = drive(planner(service, journal).search(DISCLOSURE, channel))
+    assert channel.sent == [M1, M2] and journal.states() == ["started", "delivered", "started"]
+    assert service.closes[0]["reason"] == "delivery_unknown" and len(service.steps) == 2
+    assert incomplete(result) == "AI coverage incomplete: " + executor.NOT_KNOWN
+
+
 def test_a_failure_inside_the_runner_while_an_action_is_out_closes_the_session_as_uncertain():
     class Breaks(FakeChannel):
         async def run_conversation(self, next_turn, **named):

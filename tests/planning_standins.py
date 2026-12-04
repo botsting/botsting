@@ -311,14 +311,17 @@ class FakeChannel:
 
 
 class MemoryJournal:
-    """The journal, kept in a list. `fails`: writing raises, as a full disk would."""
+    """The journal, kept in a list. `fails`: every write raises, as a full disk would. `fails_at`: these writes do,
+    counted from 1 (a write that fails is counted too)."""
 
-    def __init__(self, fails: bool = False) -> None:
+    def __init__(self, fails: bool = False, fails_at: tuple[int, ...] = ()) -> None:
         self.lines: list[tuple[str, str, str, str]] = []
-        self.fails = fails
+        self.fails, self.fails_at = fails, fails_at
+        self.writes = 0
 
     def record(self, session: str, action: str, text_sha256: str, state: str) -> None:
-        if self.fails:
+        self.writes += 1
+        if self.fails or self.writes in self.fails_at:
             raise OSError("no space left on device")
         self.lines.append((session, action, text_sha256, state))
 

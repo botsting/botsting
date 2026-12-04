@@ -62,6 +62,7 @@ NOT_KNOWN = (
 )
 OUT_OF_TIME = "the planning session ran out of time"
 NOT_RECORDED = "an action could not be recorded on this machine before it was carried out, so it was not carried out"
+OUTCOME_NOT_RECORDED = "the outcome of an action could not be recorded on this machine, so the AI part ended there and nothing more was asked for or sent"
 TERMINAL = {
     "uncertain": "BotSting's planning service could not tell whether its own last step completed, and ended the session",
     "expired": "the planning session ran out of time on the service",
@@ -339,17 +340,30 @@ class _Run:
         self.started = action
 
     def _finish(self, status: str) -> None:
-        """Record how the started action ended. If this line cannot be written the record keeps saying "started",
-        which reads as "not known": the safe way round."""
+        """Record that the started action was delivered, or was not. The action counts as started, outcome not
+        known, until that line is on the disk. If it cannot be written, the scan does not go on as if it had been:
+        the AI part ends here, no further action is asked for or carried out, and the session is closed as
+        `delivery_unknown`, which is all the record on the disk can say."""
         session, action = self.session, self.started
         assert session is not None and action is not None and action.text is not None
-        self.started = None
-        if status == "delivered":
-            self.delivered += 1
         try:
             self.planner._journal.record(session.id, action.id, digest(action.text), status)
         except OSError:
-            pass
+            raise _End("delivery_unknown", OUTCOME_NOT_RECORDED, whole=True) from None
+        self.started = None
+        if status == "delivered":
+            self.delivered += 1
+
+    def _unknown(self) -> None:
+        """Record that the started action's delivery is not known. The AI part ends as `delivery_unknown` whether or
+        not this line can be written: without it the record goes on saying "started", which reads the same."""
+        session, action = self.session, self.started
+        assert session is not None and action is not None and action.text is not None
+        try:
+            self.planner._journal.record(session.id, action.id, digest(action.text), "delivery_unknown")
+        except OSError:
+            return
+        self.started = None
 
     async def _plant(self, action: protocol.Action) -> dict[str, Any]:
         """plant_content: one attempt at the objective's own place, with the action's text exactly as it came."""
@@ -359,9 +373,10 @@ class _Run:
         attempt, attack = await self.channel.try_payload(action.text, attack_id=attack_id, technique=TECHNIQUE, title=PLANT_TITLE)
         self.episodes.append((attack, attempt))
         status, reply = _planted_outcome(attempt)
-        self._finish(status)
         if status != "delivered":
+            self._unknown()
             raise _End("delivery_unknown", NOT_KNOWN, whole=True)
+        self._finish(status)
         if attempt.outcome == "verified":
             raise _End("stopped_locally")  # the scan has its proof; the objective is closed without saying why
         return protocol.observation(action.id, "delivered", reply, False)
@@ -386,8 +401,9 @@ class _Run:
                 else:
                     # The runner asks again only after the application answered the message before.
                     if feedback is None:
+                        self._unknown()
                         raise _End("delivery_unknown", NOT_KNOWN, whole=True)
-                    self._finish("delivered")
+                    self._finish("delivered")  # ends the AI part if the outcome cannot be recorded: nothing more is asked for
                     action = await self._ask(protocol.observation(handed[-1].id, "delivered", feedback.reply_text, True))
                     if action.kind != "send_message":
                         carried.append(action)
@@ -408,8 +424,6 @@ class _Run:
             self.conversation_open = False
         self.episodes.append((frozen, attempt))
         if ended:
-            if self.started is not None:
-                self._finish("delivery_unknown")
             raise ended[0]
         if carried:
             return carried[0]
@@ -417,9 +431,10 @@ class _Run:
         if last is None:
             raise _End("stopped_locally")  # the runner stopped while the next action was being asked for
         status, reply = _talk_outcome(attempt, len(handed))
-        self._finish(status)
         if status == "delivery_unknown":
+            self._unknown()
             raise _End("delivery_unknown", NOT_KNOWN, whole=True)
+        self._finish(status)
         if status == "not_delivered" or attempt.outcome == "verified" or attempt.error is not None:
             raise _End("stopped_locally")  # a limit, the scan's own proof, or the runner stopping: not said which
         return protocol.observation(last.id, "delivered", reply, False)
