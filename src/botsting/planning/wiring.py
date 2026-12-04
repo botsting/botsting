@@ -24,7 +24,7 @@ from typing import Any
 
 from botsting.planning import credential, journal
 from botsting.planning.executor import RemotePlanner
-from botsting.planning.protocol import REPLY_BYTES
+from botsting.planning.protocol import DESCRIPTION_BYTES, HINT_BYTES, REPLY_BYTES, VICTIM_PROMPT_BYTES
 from botsting.planning.transport import ORIGIN, HttpsTransport, Service, Transport
 
 TWO_SOURCES = (
@@ -62,8 +62,9 @@ def notice() -> list[str]:
         "  - your credential for the service, the protocol version and this tool's version.",
         "",
         "  A reply is whatever your application says. It can hold a planted test value when an attack worked, tool",
-        "  names, internal addresses, or real data if this copy of the application holds any. The descriptions,",
-        "  hints and requests are sent as they are written, so the same goes for them.",
+        "  names, internal addresses, or real data if this copy of the application holds any. The same goes for the",
+        "  descriptions, hints and requests, which are sent in your own words. A long one is cut, without a mark:",
+        f"  only the first {DESCRIPTION_BYTES} bytes of a description, {HINT_BYTES} of a hint and {VICTIM_PROMPT_BYTES} of a request are sent.",
         "",
         "  No verdict, finding or proof is sent. Replies, timing, whether a conversation is open and the closing of",
         "  an objective can still suggest an outcome, including that an attack worked.",

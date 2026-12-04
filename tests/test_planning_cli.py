@@ -132,6 +132,7 @@ def test_the_notice_says_what_is_sent_where_and_what_is_not():
         "planted test value",
         "internal addresses",
         "real data",
+        "A long one is cut, without a mark: only the first 500 bytes of a description, 300 of a hint and 500 of a request are sent",
         "No verdict, finding or proof is sent",
         "can still suggest an outcome, including that an attack worked",
         "language-model provider",
