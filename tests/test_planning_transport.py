@@ -27,17 +27,21 @@ PATHS = [
 
 
 def test_the_origin_is_written_in_the_code():
-    assert transport.ORIGIN == "https://api.botsting.com"
+    assert transport.ORIGIN == "https://plan.botsting.com"
     assert transport.BASE_PATH == "/v1/plan"
+    # The report service (`botsting conclusion`) is another service at another name; this client never uses it.
+    from botsting.conclusion import CONCLUSION_URL
+
+    assert urlsplit(CONCLUSION_URL).hostname == "api.botsting.com" != urlsplit(transport.ORIGIN).hostname
     assert transport.TRIES == 3
 
 
 @pytest.mark.parametrize("path", PATHS)
 def test_every_call_goes_to_the_one_origin(path):
     parts = urlsplit(address(path))
-    assert address(path) == "https://api.botsting.com/v1/plan" + path
-    assert (parts.scheme, parts.netloc, parts.query, parts.fragment) == ("https", "api.botsting.com", "", "")
-    assert parts.hostname == "api.botsting.com" and parts.username is None and parts.port is None
+    assert address(path) == "https://plan.botsting.com/v1/plan" + path
+    assert (parts.scheme, parts.netloc, parts.query, parts.fragment) == ("https", "plan.botsting.com", "", "")
+    assert parts.hostname == "plan.botsting.com" and parts.username is None and parts.port is None
 
 
 @pytest.mark.parametrize(

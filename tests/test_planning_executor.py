@@ -884,5 +884,5 @@ def test_every_request_is_a_call_of_the_protocol_and_every_body_is_small():
     drive(plan.search(DISCLOSURE, FakeChannel(DISCLOSURE)))
     drive(plan.search(PLANTED, FakeChannel(PLANTED)))
     for sent in service.sent:
-        assert address(sent.path).startswith("https://api.botsting.com/v1/plan/") and sent.method in ("POST", "DELETE")
+        assert address(sent.path).startswith("https://plan.botsting.com/v1/plan/") and sent.method in ("POST", "DELETE")
         assert len(sent.body) <= protocol.BODY_BYTES and isinstance(json.loads(sent.body), dict)

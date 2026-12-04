@@ -138,7 +138,7 @@ def test_httpx_is_used_in_one_module():
 
 
 def test_the_only_address_in_the_package_is_the_fixed_origin():
-    assert transport.ORIGIN == "https://api.botsting.com" and transport.BASE_PATH == "/v1/plan"
+    assert transport.ORIGIN == "https://plan.botsting.com" and transport.BASE_PATH == "/v1/plan"
     addresses: list[tuple[str, str]] = []
     for path in MODULES:
         for node in ast.walk(tree(path)):
@@ -147,7 +147,7 @@ def test_the_only_address_in_the_package_is_the_fixed_origin():
                 addresses += [
                     (path.name, found) for found in re.findall(r"[a-z][a-z0-9+.-]*://[^\s\"'<>)]*", text, re.IGNORECASE)
                 ]
-    assert addresses == [("transport.py", "https://api.botsting.com")]
+    assert addresses == [("transport.py", "https://plan.botsting.com")]
     # And no host is written without its scheme: the service's name appears in that one constant only.
     hosts = [path.name for path in MODULES for line in path.read_text(encoding="utf-8").splitlines() if "botsting.com" in line]
     assert hosts == ["transport.py"]

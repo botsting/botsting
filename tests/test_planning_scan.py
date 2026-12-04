@@ -309,14 +309,14 @@ def test_the_real_transport_sends_one_request_to_the_origin_with_the_credential_
 
     assert exchange(handler) == Answer(200, b'{"ok":true}')
     (request,) = seen
-    assert str(request.url) == "https://api.botsting.com/v1/plan/sessions" and request.method == "POST"
+    assert str(request.url) == "https://plan.botsting.com/v1/plan/sessions" and request.method == "POST"
     assert request.content == b'{"a":1}' and request.headers["content-type"] == "application/json"
     assert request.headers["authorization"] == f"Bearer {CREDENTIAL}" and CREDENTIAL not in str(request.url)
     assert request.headers["user-agent"] == f"botsting/{__version__}"
 
     assert exchange(handler, "DELETE", "/sessions/session-0001", b'{"reason":"finished"}').status == 200
     assert seen[1].method == "DELETE" and seen[1].content == b'{"reason":"finished"}'
-    assert str(seen[1].url) == "https://api.botsting.com/v1/plan/sessions/session-0001"
+    assert str(seen[1].url) == "https://plan.botsting.com/v1/plan/sessions/session-0001"
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
@@ -330,7 +330,7 @@ def test_the_real_transport_does_not_follow_a_redirect(status):
     with pytest.raises(Unreachable) as refused:
         exchange(handler)
     assert refused.value.again is False and "redirect" in str(refused.value)
-    assert [request.url.host for request in seen] == ["api.botsting.com"]  # one request, and none to the other host
+    assert [request.url.host for request in seen] == ["plan.botsting.com"]  # one request, and none to the other host
 
 
 def test_the_real_transport_drops_an_answer_that_is_too_large():

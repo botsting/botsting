@@ -30,7 +30,7 @@ from botsting.planning.protocol import BODY_BYTES
 
 _T = TypeVar("_T")
 
-ORIGIN = "https://api.botsting.com"
+ORIGIN = "https://plan.botsting.com"  # the planning service's own host; the report service is another, at another name
 BASE_PATH = "/v1/plan"
 EXCHANGE_SECONDS = 30.0  # one request and its answer, in all
 CLOSE_SECONDS = 10.0  # closing a session, in all: every try and every pause

@@ -90,7 +90,7 @@ def test_no_option_or_environment_variable_names_the_service(monkeypatch):
         monkeypatch.setenv(name, "https://stand-in.invalid")
     from botsting.planning import transport
 
-    assert transport.address("/sessions") == "https://api.botsting.com/v1/plan/sessions"
+    assert transport.address("/sessions") == "https://plan.botsting.com/v1/plan/sessions"
 
 
 # -- the notice and the question ----------------------------------------------------------------------------------------
