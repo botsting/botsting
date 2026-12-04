@@ -10,7 +10,7 @@ import inspect
 from urllib.parse import urlsplit
 
 import pytest
-from planning_standins import CREDENTIAL, drive
+from planning_standins import CREDENTIAL, drive, no_limit
 
 from botsting import __version__
 from botsting.planning import transport
@@ -88,7 +88,7 @@ def test_a_request_over_the_size_limit_is_not_sent():
 
 def test_nothing_can_be_given_to_the_transport_that_changes_where_it_connects():
     assert list(inspect.signature(HttpsTransport.__init__).parameters) == ["self", "inner", "seconds"]
-    assert list(inspect.signature(Service.__init__).parameters) == ["self", "transport", "credential", "sleep"]
+    assert list(inspect.signature(Service.__init__).parameters) == ["self", "transport", "credential", "sleep", "within"]
     assert list(inspect.signature(address).parameters) == ["path"]
 
 
@@ -339,7 +339,7 @@ def test_a_pending_answer_is_asked_for_again_after_the_wait_it_names():
 def test_the_service_makes_exactly_the_four_calls():
     waits, sleep = sleeper()
     wire = Scripted(OK, OK, OK, OK)
-    service = Service(wire, CREDENTIAL, sleep=sleep)
+    service = Service(wire, CREDENTIAL, sleep=sleep, within=no_limit)
     drive(service.credentials(b"c"))
     drive(service.open(b"o"))
     drive(service.step("session-0001", b"s", lambda answer: None))
@@ -351,6 +351,26 @@ def test_the_service_makes_exactly_the_four_calls():
         ("DELETE", "/sessions/session-0001", b"d", CREDENTIAL),
     ]
     assert sorted(name for name in vars(Service) if not name.startswith("_")) == ["close", "credentials", "open", "step"]
+
+
+def test_closing_has_ten_seconds_in_all_and_a_step_has_what_is_left_of_its_session():
+    given: list[float] = []
+
+    async def timed(work, seconds: float):
+        given.append(seconds)
+        return await work
+
+    waits, sleep = sleeper()
+    wire = Scripted(DOWN, BUSY, OK, OK, DOWN, OK)
+    service = Service(wire, CREDENTIAL, sleep=sleep, within=timed)
+    assert drive(service.close("session-0001", b"d")) == OK  # three tries, under the one budget
+    assert given == [transport.CLOSE_SECONDS] == [10.0] and len(wire.sent) == 3
+    assert drive(service.step("session-0001", b"s", lambda answer: None)) == OK  # no time named: only each exchange's own
+    assert given == [10.0]
+    assert drive(service.step("session-0001", b"s", lambda answer: None, seconds=12.5)) == OK  # a retry inside it
+    assert given == [10.0, 12.5] and len(wire.sent) == 6
+    drive(Service(Scripted(OK), CREDENTIAL, sleep=sleep, within=timed).close("session-0001", b"d", tries=1))
+    assert given == [10.0, 12.5, 10.0]
 
 
 def test_an_invite_code_is_sent_once_whatever_happens():

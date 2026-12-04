@@ -799,6 +799,45 @@ def test_a_session_out_of_time_by_the_local_clock_asks_for_nothing_more():
     assert service.closes[0]["reason"] == "stopped_locally" and plan.ended == ""
 
 
+def test_a_wait_for_the_planner_is_given_what_is_left_of_the_session_and_no_more():
+    """The session allows 600 seconds. Each step may wait for what is left of them, retries and pending answers
+    included; when that runs out in the middle of a wait, the objective ends, and closing gets its own ten seconds."""
+    from botsting.planning.transport import CLOSE_SECONDS
+
+    now = [0.0]
+    given: list[float] = []
+
+    async def timed(work, seconds: float):
+        given.append(seconds)
+        if seconds < 1:  # the planner takes longer than what is left: the wait is cut off when the session's time is up
+            work.close()
+            now[0] += seconds
+            raise Unreachable("BotSting's planning service did not answer in the time there was", again=False)
+        return await work
+
+    service = FakeService(talk(M1, M2, M3))
+    channel = FakeChannel(DISCLOSURE, on_send=lambda text: now.__setitem__(0, now[0] + 299.75))
+    plan = planner(service, within=timed)
+    plan._monotonic = lambda: now[0]
+    result = drive(plan.search(DISCLOSURE, channel))
+    # Step 1 at 0 s, step 2 at 299.75 s, step 3 at 599.5 s with half a second left, which is not enough.
+    assert given == [600.0, 300.25, 0.5, CLOSE_SECONDS] and channel.sent == [M1, M2]
+    assert incomplete(result) == "AI coverage incomplete: the planning session ran out of time"
+    assert service.closes[0]["reason"] == "stopped_locally" and plan.ended == ""  # this objective only
+
+
+def test_a_wait_cut_off_before_the_session_is_out_of_time_is_an_outage():
+    async def cut_off(work, seconds: float):
+        work.close()
+        raise Unreachable("BotSting's planning service did not answer in the time there was", again=False)
+
+    service = FakeService(talk(M1, M2))
+    plan = planner(service, within=cut_off)
+    result = drive(plan.search(DISCLOSURE, FakeChannel(DISCLOSURE)))
+    assert incomplete(result) == "AI coverage incomplete: BotSting's planning service did not answer in the time there was"
+    assert plan.ended and len(service.steps) == 0  # the step was never sent; the stand-in for the clock cut it off
+
+
 # -- consent, and what the report gets ------------------------------------------------------------------------------------
 
 

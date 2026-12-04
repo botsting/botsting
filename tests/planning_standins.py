@@ -344,10 +344,17 @@ async def no_sleep(seconds: float) -> None:
     return None
 
 
-def planner(service: FakeService, journal: Any = None, sleep: Any = no_sleep, **options: Any) -> RemotePlanner:
+async def no_limit(work: Any, seconds: float) -> Any:
+    """In place of transport.within, which needs an event loop to keep time: the work is simply done."""
+    return await work
+
+
+def planner(
+    service: FakeService, journal: Any = None, sleep: Any = no_sleep, within: Any = no_limit, **options: Any
+) -> RemotePlanner:
     options.setdefault("consent", True)
     return RemotePlanner(
-        Service(service, CREDENTIAL, sleep=sleep),
+        Service(service, CREDENTIAL, sleep=sleep, within=within),
         journal=journal if journal is not None else MemoryJournal(),
         clock=lambda: NOW,
         monotonic=lambda: 0.0,

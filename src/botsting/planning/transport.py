@@ -23,14 +23,17 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from botsting import __version__
 from botsting.planning.protocol import BODY_BYTES
 
+_T = TypeVar("_T")
+
 ORIGIN = "https://api.botsting.com"
 BASE_PATH = "/v1/plan"
 EXCHANGE_SECONDS = 30.0  # one request and its answer, in all
+CLOSE_SECONDS = 10.0  # closing a session, in all: every try and every pause
 TRIES = 3
 PAUSES = (1.0, 2.0)  # before the second and the third try
 RETRIED_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -182,18 +185,34 @@ async def send(
     raise AssertionError("unreachable")  # the loop returns or raises on its last try
 
 
+async def within(work: Awaitable[_T], seconds: float) -> _T:
+    """`work`, given `seconds` in all, tries and waits between them included. Unreachable when the time runs out."""
+    try:
+        async with asyncio.timeout(max(0.0, seconds)):
+            return await work
+    except TimeoutError:
+        raise Unreachable("BotSting's planning service did not answer in the time there was", again=False) from None
+
+
 class Service:
-    """The four calls, for one credential. Each returns the answer as it came; reading it is protocol.py's job."""
+    """The four calls, for one credential. Each returns the answer as it came; reading it is protocol.py's job.
+
+    Two of them have a time of their own on top of each exchange's deadline. A step is given what is left of its
+    session's life (the caller says how much), so waiting for the planner never outlasts the session. Closing a
+    session is given CLOSE_SECONDS in all: it is cleaning up, often after the scan has already stopped, and must not
+    hold the scan for three exchanges' worth of deadlines."""
 
     def __init__(
         self,
         transport: Transport,
         credential: str | None,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        within: Callable[[Awaitable[Answer], float], Awaitable[Answer]] = within,
     ) -> None:
         self._transport = transport
         self._credential = credential
         self._sleep = sleep
+        self._within = within
 
     async def credentials(self, body: bytes) -> Answer:
         """Exchange an invite code. Sent once: a code is not sent a second time on a guess."""
@@ -202,10 +221,15 @@ class Service:
     async def open(self, body: bytes) -> Answer:
         return await send(self._transport, "POST", "/sessions", body, self._credential, sleep=self._sleep)
 
-    async def step(self, session: str, body: bytes, not_yet: Callable[[Answer], float | None]) -> Answer:
+    async def step(
+        self, session: str, body: bytes, not_yet: Callable[[Answer], float | None], seconds: float | None = None
+    ) -> Answer:
+        """`seconds`: what is left of the session's life; the tries and the waits for a pending answer share it."""
         path = f"/sessions/{session}/steps"
-        return await send(self._transport, "POST", path, body, self._credential, not_yet=not_yet, sleep=self._sleep)
+        work = send(self._transport, "POST", path, body, self._credential, not_yet=not_yet, sleep=self._sleep)
+        return await (work if seconds is None else self._within(work, seconds))
 
     async def close(self, session: str, body: bytes, tries: int = TRIES) -> Answer:
         path = f"/sessions/{session}"
-        return await send(self._transport, "DELETE", path, body, self._credential, tries=tries, sleep=self._sleep)
+        work = send(self._transport, "DELETE", path, body, self._credential, tries=tries, sleep=self._sleep)
+        return await self._within(work, CLOSE_SECONDS)

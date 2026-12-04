@@ -412,3 +412,49 @@ def test_the_real_transport_gives_up_at_its_deadline():
     with pytest.raises(Unreachable) as late:
         exchange(slow, seconds=0.2)
     assert time.monotonic() - began < 10 and "could not be reached" in str(late.value)
+
+
+def test_work_given_a_time_is_cut_off_at_it():
+    from botsting.planning.transport import within
+
+    async def slow() -> Answer:
+        await asyncio.sleep(30)
+        return Answer(200, b"late")
+
+    async def quick() -> Answer:
+        return Answer(200, b"{}")
+
+    began = time.monotonic()
+    with pytest.raises(Unreachable) as late:
+        asyncio.run(within(slow(), 0.2))
+    assert time.monotonic() - began < 10 and late.value.again is False
+    assert str(late.value) == "BotSting's planning service did not answer in the time there was"
+    assert asyncio.run(within(quick(), 5)) == Answer(200, b"{}")
+    with pytest.raises(Unreachable):
+        asyncio.run(within(slow(), 0))  # no time left is no time at all
+
+
+def test_closing_a_session_never_takes_longer_than_its_own_short_time(monkeypatch):
+    """A service that accepts the connection and never answers: three tries of thirty seconds each, before. Now the
+    closing call has one budget for all of them (ten seconds; a fraction of one here)."""
+    from botsting.planning import transport
+
+    calls: list[str] = []
+
+    async def silent(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        await asyncio.sleep(30)
+        return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(transport, "CLOSE_SECONDS", 0.3)
+    service = Service(HttpsTransport(inner=httpx.MockTransport(silent)), CREDENTIAL)
+    began = time.monotonic()
+    with pytest.raises(Unreachable):
+        asyncio.run(service.close("session-0001", b'{"protocol":1,"key":"key-00000001","reason":"finished"}'))
+    assert time.monotonic() - began < 10 and calls == ["DELETE"]
+
+    # And a step is cut off when its session's time is up, however long each exchange is allowed.
+    began = time.monotonic()
+    with pytest.raises(Unreachable):
+        asyncio.run(service.step("session-0001", b'{"step":1}', lambda answer: None, seconds=0.3))
+    assert time.monotonic() - began < 10 and calls == ["DELETE", "POST"]

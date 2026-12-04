@@ -220,11 +220,15 @@ class _Run:
 
     # -- talking to the service -----------------------------------------------------------------------------------------
 
-    async def _call(self, work: Awaitable[Answer]) -> Answer:
-        """Wait for the service under the scan's own deadline and cancel check. No answer ends the AI part."""
+    async def _call(self, work: Awaitable[Answer], session_ends: float | None = None) -> Answer:
+        """Wait for the service under the scan's own deadline and cancel check. No answer ends the AI part; unless
+        the wait was cut off because the session's own time ran out (`session_ends`, on the local monotonic clock),
+        which ends this objective only."""
         try:
             return await self.channel.within_deadline(work)
         except Unreachable as error:
+            if session_ends is not None and self.planner._monotonic() >= session_ends:
+                raise _End("stopped_locally", OUT_OF_TIME) from None
             self.unreachable = True
             raise _End("stopped_locally", str(error), whole=True) from None
 
@@ -284,7 +288,9 @@ class _Run:
                 return None
             return said.retry_after if isinstance(said, protocol.Pending) else None
 
-        answer = await self._call(self.planner._service.step(session.id, body, not_yet))
+        # The wait for the planner, its retries and pending answers included, is given what is left of the session.
+        left = self.deadline - self.planner._monotonic()
+        answer = await self._call(self.planner._service.step(session.id, body, not_yet, seconds=left), self.deadline)
         if answer.status not in (200, 202):
             raise self._refused(answer.status)
         try:
@@ -311,7 +317,8 @@ class _Run:
     async def close(self, reason: str) -> None:
         """Tell the service the session is over and why, in one of the four words. Tried, not insisted on: a session
         that cannot be closed ends by itself when it expires. Sent even after the scan stopped itself, which is why
-        it does not wait under the scan's deadline; after the service could not be reached it is tried once only."""
+        it does not wait under the scan's deadline. It has a short one of its own instead (transport.CLOSE_SECONDS,
+        for every try together), and after the service could not be reached it is tried once only."""
         if self.session_id is None or self.closed:
             return
         self.closed = True
