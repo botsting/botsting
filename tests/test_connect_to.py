@@ -292,6 +292,10 @@ def test_a_target_on_another_host_is_refused_when_it_is_built(tmp_path, monkeypa
         assert main(["scan", "--target", spec, "--out", "scan.json"]) == 2
         assert "error: BOTSTING_CONNECT_TO is set for the host staging.example.com" in capsys.readouterr().err
     assert main(["doctor", "--target", "http:bot"]) == 2
+    checked = capsys.readouterr().out
+    assert "BOTSTING_CONNECT_TO is set for the host staging.example.com" in checked
+    assert "Unset BOTSTING_CONNECT_TO, or set it for this bot's host" in checked  # what to fix is the variable,
+    assert "Describe the bot in botsting.targets.json" not in checked  # not the description, which is fine
     assert not (tmp_path / "scan.json").exists()
 
 

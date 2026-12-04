@@ -188,6 +188,21 @@ def test_nothing_is_sent_without_an_authorization_on_record(folder, monkeypatch,
     assert list(folder.iterdir()) == []  # and no authorization was recorded
 
 
+def test_a_bot_on_this_machine_with_no_record_is_told_what_a_scan_without_a_keyboard_is_told(folder, monkeypatch, capsys):
+    """It does not go on without an authorization: it says to run `botsting authorize` first, in the scan's own words."""
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **options: Unreachable())  # anything sent would fail the test
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))  # no keyboard: a scan cannot ask for a name either
+    assert main(["scan", URL, "--out", "scan.json"]) == 2
+    scan_said = capsys.readouterr().out
+    assert main(["discover", URL]) == EXIT_FAILED
+    look_said = capsys.readouterr().out
+    assert scan_said.startswith("Not scanned: ") and look_said.startswith("Not discovered: ")
+    assert look_said.removeprefix("Not discovered: ") == scan_said.removeprefix("Not scanned: ")
+    assert "no one has authorized a test of http://127.0.0.1:8000" in look_said
+    assert 'botsting authorize http://127.0.0.1:8000 --by "YOUR NAME"' in look_said
+    assert list(folder.iterdir()) == []
+
+
 def test_an_expired_authorization_or_a_bad_address_is_refused_before_anything_is_sent(folder):
     long_ago = datetime(2020, 1, 1, tzinfo=UTC)
     AuthorizationStore().add(new_authorization(ORIGIN, "Dana Levi", "the support bot", "test", 1, long_ago))
