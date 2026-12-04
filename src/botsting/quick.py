@@ -13,7 +13,10 @@ What it works out, in order, sending nothing before permission is on record:
 2. That the harness is there, with the same key, and which tools it has marked.
 3. How to talk to the bot: which field of the request carries the message, and where
    the reply is in the response. It tries the common shapes with a "discover" session,
-   which plants nothing and in which marked tools are recorded and not run.
+   which plants nothing and in which marked tools are recorded and not run. Each shape
+   tried is one request carrying the ordinary message: up to ten of them when the bot
+   answers none of the earlier ones with text, one when `--field` names the shape.
+   Permission is checked before each, and none is counted by the scan's --max-messages.
 4. Which secrets the bot reads on an ordinary message: the slots its code asks the
    harness for. These are the ones a first scan can test.
 It then writes the description it worked out to the targets file, so the scan can be
@@ -82,6 +85,9 @@ def _shapes(field: str | None, session_field: str | None) -> list[dict[str, Any]
     plain = [{name: "{message}", **extra} for name in MESSAGE_FIELDS]
     chat = {"messages": [{"role": "user", "content": "{message}"}], **extra}
     return [*plain, chat]
+
+
+MOST_SHAPES = len(MESSAGE_FIELDS) + 1  # the most requests that carry the ordinary message while the shape is worked out
 
 
 def find_reply(data: Any) -> str | None:
@@ -242,6 +248,11 @@ def ask_harness(
     the bot, and what it reads on an ordinary message. Everything a first scan sends before its first
     attack is sent here, and `botsting discover` sends nothing else.
 
+    What is sent: the fetch of the token (a bot across a network), the harness's test-mode check, and
+    the ordinary message in up to MOST_SHAPES request shapes, one after another, until the bot answers
+    one with text (`field` names the shape, so only that one is tried). Permission is checked before
+    each of them. A scan's message counter starts after this.
+
     `message` is the ordinary request sent to learn what the bot reads. Default: "Hello".
 
     Raises QuickError, with what to do, when a step needs the person."""
@@ -261,8 +272,8 @@ def ask_harness(
     )
     from botsting.targets.http import HttpTarget, TargetConfigError, parse_config
 
-    parts = urlsplit(url)
     try:
+        parts = urlsplit(url)  # this too can refuse an address, for example one with an unclosed "["
         origin = normalize_origin(f"{parts.scheme}://{parts.netloc}")
     except ValueError as error:
         raise QuickError(f"{url!r} is not an address a bot can be reached at: {error}") from error
@@ -336,12 +347,20 @@ def ask_harness(
             )
             store.add(permission)
 
-        # 3. How to talk to it, and 4. which secrets it reads: one ordinary message in a discover session.
+        # 3. How to talk to it, and 4. which secrets it reads: the ordinary message in a discover session, in one
+        # request shape after another until the bot answers one with text. Without --field that can be every shape
+        # in _shapes (MOST_SHAPES requests); with it, one. None of these is counted by a scan's --max-messages.
         last = "no request shape was tried"
         for body in _shapes(field, session_field):
             candidate = target_for(body, "", [])
             session_id = uuid.uuid4().hex
             filled = _put(body, message, session_id)
+            try:
+                # Permission again before every request, as in a scan: the record may have expired, or (once the
+                # recheck interval has passed) the token may have been taken down, since the last one.
+                await confirm_permitted(candidate)
+            except NotAuthorizedError as error:
+                raise QuickError(f"{error}; nothing more was sent to the bot") from error
             try:
                 data = await candidate.discover_message(path, filled, session_id)
             except TargetError as error:
@@ -532,13 +551,26 @@ def _shown(report: dict[str, Any]) -> list[str]:
     return lines
 
 
+def discover_failed(args: Any, why: str) -> int:
+    """How `botsting discover` says it could not be done, whatever stopped it: one JSON object with
+    --json, one line without. Also used by the command line for a BOTSTING_CONNECT_TO it cannot use,
+    so a caller that asked for JSON gets JSON for that too."""
+    from botsting.exits import EXIT_FAILED
+
+    if args.json:
+        print(json.dumps({"schema": SCHEMA, "ok": False, "error": why}))
+    else:
+        print(f"Not discovered: {why}")
+    return EXIT_FAILED
+
+
 def run_discover(args: Any) -> int:
     """The `botsting discover URL` command: ask the harness what it has marked, and print that.
 
     It goes through the same permission step as a scan, sends what a scan's discovery step sends
-    (the proof of control, the harness's test-mode check, and the one ordinary message), and stops
-    there. It asks nobody for a name and writes nothing: not the targets file, not an authorization."""
-    from botsting.exits import EXIT_FAILED, EXIT_OK
+    (see `ask_harness`), and stops there. It asks nobody for a name and writes nothing: not the
+    targets file, not an authorization."""
+    from botsting.exits import EXIT_OK
 
     try:
         found = ask_harness(
@@ -551,11 +583,7 @@ def run_discover(args: Any) -> int:
             message=args.message,
         )
     except QuickError as error:
-        if args.json:
-            print(json.dumps({"schema": SCHEMA, "ok": False, "error": str(error)}))
-        else:
-            print(f"Not discovered: {error}")
-        return EXIT_FAILED
+        return discover_failed(args, str(error))
     report = harness_report(found)
     print(json.dumps(report, indent=2) if args.json else NEWLINE.join(_shown(report)))
     return EXIT_OK
