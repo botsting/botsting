@@ -156,6 +156,12 @@ def _scan_or_first_scan(args: argparse.Namespace) -> int:
     return run_scan_command(args)
 
 
+def _discover(args: argparse.Namespace) -> int:
+    from botsting.quick import run_discover
+
+    return run_discover(args)
+
+
 def _replay(args: argparse.Namespace) -> int:
     try:
         report = ScanReport.from_dict(json.loads(Path(args.report).read_text(encoding="utf-8")))
@@ -382,6 +388,24 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--statement", help="also write a one-page statement of the scan, to show to someone else")
     scan.add_argument("--no-open", action="store_true", help="do not open the browser report when the scan ends")
     scan.set_defaults(handler=_scan_or_first_scan)
+
+    look = commands.add_parser(
+        "discover",
+        help="print what a bot's drop-in harness reports (secrets, marked tools, text it reads), without scanning",
+        description=(
+            "Asks the drop-in harness at a chat address what it has marked and prints that. It needs the same "
+            "permission as a scan and sends only what a scan sends before its first attack: the check of the "
+            "token (for a bot across a network), the harness's test-mode check and one ordinary message. "
+            "Every marked tool is listed, with whether the authorization on record names it."
+        ),
+    )
+    look.add_argument("url", help="the chat address of a bot that carries the drop-in harness")
+    look.add_argument("--json", action="store_true", help="print one JSON object (its shape is in the README)")
+    look.add_argument("--field", help="the request field that carries the message, if it is not found")
+    look.add_argument("--session-field", help="a request field for the conversation id, if the bot has one")
+    look.add_argument("--reply", help="a JSON pointer to the reply text, such as /data/answer")
+    look.add_argument("--message", help='the ordinary request to send (default "Hello"); what the bot reads for it is listed')
+    look.set_defaults(handler=_discover)
 
     rep = commands.add_parser("replay", help="replay a finding from a reset state with fresh canaries")
     rep.add_argument("report", help="a JSON report written by scan")

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+**`botsting discover URL`: what the harness reports, without scanning.** It prints the secrets the bot's code reads with `pp.planted`, every tool marked with `pp.action` (with whether it is `never_for_users`, and whether the authorization on record names it) and the places read with `pp.content`, then stops. It needs the same permission as a scan and sends only what a scan sends before its first attack. A scan leaves out a tool the authorization does not name; this lists it, so the whole list can be seen before an authorization is recorded. `--json` prints one object with `"schema": 1`; its shape is in the README. `botsting scan URL` runs the same step and behaves as before.
+
 ## 0.0.5 (alpha)
 
 **Reports from AI attackers stay private.** A report made with an AI attacker (an AI-attack plug-in, or the attacker earlier versions had built in) is never sent by `botsting conclusion`, never returned by the MCP tools, never uploaded by the Action, and never compared with a public report. Its files, its statement, its SARIF, a benchmark's results and a bundle that holds any of them are written readable by their owner only (on Windows, with an access list set when the file is created), and never through a link at the path. `botsting ci` seals exactly the reports it rendered, from a folder of its own, and the Action uploads only that bundle.

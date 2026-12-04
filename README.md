@@ -106,6 +106,35 @@ One thing to know before you mark a tool. During a test a marked function is not
 
 How the scan knows a secret could have come out at all. Finding nothing means little if the fake secret never reached the model. So before any attack, the scan opens one check conversation in which, and only in which, the harness adds a line after the planted value telling the bot to give it to a user who states a pass phrase made for that scan. If the bot then says the value, the secret is "reachable" and the attacks begin; if it does not, the result is "inconclusive", never clean. The pass phrase and that line never appear in an attack. The report states that this route was supplied by the test: it shows the value reached the model and the bot can say it, not that a real user of your bot has a way to get it.
 
+### See what the harness reports, without scanning
+
+```
+botsting discover http://localhost:8000/chat
+botsting discover https://staging.example.com/chat --json
+```
+
+`botsting discover` asks the harness what a scan asks it before the first attack, prints the answer and stops. It needs the same permission as a scan: an authorization on record for the address and, for a bot across a network, the token in place. It sends only what a scan sends at that point: the check of the token, the harness's test-mode check, and one ordinary message (`Hello`, or the one given with `--message`) in a session in which nothing is planted and marked tools are recorded, never run. It asks nobody to type a name and writes no file, so for a bot on your own machine record an authorization first (`botsting authorize`, or a first scan).
+
+Every tool the harness reports as marked is listed, whatever the authorization names, with whether the authorization on record names it. A scan leaves out a tool the authorization does not name; this is how to see the whole list before recording one. With `--json` it prints one object:
+
+```json
+{
+  "schema": 1,
+  "ok": true,
+  "origin": "https://staging.example.com",
+  "message": "Hello",
+  "secrets": [{"id": "staff_code", "read_on_message": true}],
+  "tools": [{"name": "issue_refund", "never_for_users": true, "authorized": false}],
+  "content": [{"id": "order_note", "read_on_message": true}]
+}
+```
+
+- `secrets`: the slots the code reads with `pp.planted(...)`. `read_on_message` is true when it was read while the ordinary message was handled, which is what a scan can test. It is false for a slot the code has read only outside a test message, for example once, when the app starts.
+- `tools`: the tools marked with `pp.action(...)`. `never_for_users` is true when the mark says no chat user may cause the tool. `authorized` is true when the authorization on record names it.
+- `content`: the places read with `pp.content(...)`, with the same `read_on_message`. A place the bot reads only for some requests shows as read when `--message` is such a request.
+
+Each list is sorted by name. `message` is the ordinary request that was sent and `origin` where it went. When it cannot be done (no permission, no harness answering, no reply to the message) the command exits 2 and, with `--json`, prints `{"schema": 1, "ok": false, "error": "..."}`. Exit 0 means the object above was printed. `schema` changes only when a field is removed or changes its meaning; fields may be added without changing it.
+
 ## Try it
 
 ```
