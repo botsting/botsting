@@ -11,6 +11,7 @@ stays private, and what happens when the service goes away in the middle of a sc
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 import stat
@@ -335,6 +336,62 @@ def test_the_real_transport_does_not_follow_a_redirect(status):
 def test_the_real_transport_drops_an_answer_that_is_too_large():
     with pytest.raises(Unreachable):
         exchange(lambda request: httpx.Response(200, content=b"x" * 70_000))
+
+
+class Pieces(httpx.AsyncByteStream):
+    """A body that arrives a piece at a time, as from a connection, counting the pieces that were taken."""
+
+    def __init__(self, pieces: list[bytes]) -> None:
+        self.pieces, self.taken = pieces, 0
+
+    async def __aiter__(self):
+        for piece in self.pieces:
+            self.taken += 1
+            yield piece
+
+
+def test_the_real_transport_asks_for_an_unencoded_answer_and_refuses_an_encoded_one_unread():
+    """A small compressed body that would expand far past the limit: about 5 KB of gzip for 5 MB."""
+    small = gzip.compress(b"\0" * 5_000_000)
+    assert len(small) < 6_000
+    asked: list[str] = []
+    body = Pieces([small])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["accept-encoding"])
+        return httpx.Response(200, headers={"Content-Encoding": "gzip", "Content-Length": str(len(small))}, stream=body)
+
+    with pytest.raises(Unreachable) as refused:
+        exchange(handler)
+    assert asked == ["identity"] and body.taken == 0
+    assert refused.value.again is False and "encoded answer" in str(refused.value)
+
+
+def test_the_real_transport_never_expands_what_it_reads():
+    """The same compressed bytes without the header that names them: they are handed on as they are, small, and
+    then fail to be JSON. Nothing decodes them."""
+    small = gzip.compress(b"\0" * 5_000_000)
+    assert exchange(lambda request: httpx.Response(200, stream=Pieces([small]))) == Answer(200, small)
+    from botsting.planning import protocol
+
+    with pytest.raises(protocol.ProtocolError):
+        protocol.decode(small)
+
+
+def test_the_real_transport_stops_reading_an_over_long_body_at_the_limit():
+    """An unencoded body that declares no length and goes on past 64 KiB."""
+    body = Pieces([b"x" * 40_000] * 10)
+    with pytest.raises(Unreachable) as refused:
+        exchange(lambda request: httpx.Response(200, stream=body))
+    assert body.taken == 2 and refused.value.again is False  # the second piece would pass the limit; eight are never taken
+
+    one = Pieces([b"x" * 5_000_000, b"y"])
+    with pytest.raises(Unreachable):
+        exchange(lambda request: httpx.Response(200, stream=one))
+    assert one.taken == 1
+
+    fits = Pieces([b"x" * 30_000, b"y" * 30_000])
+    assert exchange(lambda request: httpx.Response(200, stream=fits)) == Answer(200, b"x" * 30_000 + b"y" * 30_000)
 
 
 def test_the_real_transport_reports_a_failed_connection_without_its_details():

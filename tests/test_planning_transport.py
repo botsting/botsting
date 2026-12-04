@@ -97,10 +97,11 @@ def test_the_credential_is_in_one_header_and_nowhere_else():
     assert made == {
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "Accept-Encoding": "identity",
         "User-Agent": f"botsting/{__version__}",
         "Authorization": f"Bearer {CREDENTIAL}",
     }
-    assert "Authorization" not in headers(None)
+    assert "Authorization" not in headers(None) and headers(None)["Accept-Encoding"] == "identity"
     assert all(CREDENTIAL not in address(path) for path in PATHS)
 
 
@@ -108,20 +109,115 @@ def test_the_credential_is_in_one_header_and_nowhere_else():
 
 
 class Response:
-    """What _bounded reads of an httpx response."""
+    """What _bounded reads of an httpx response: the status, the headers, and the body as it came off the wire, a
+    piece at a time. `read` counts the pieces that were taken. Reading through a decoder is a failure of the test."""
 
-    def __init__(self, status: int, chunks: list[bytes], declared: str | None = None, location: str | None = None) -> None:
+    def __init__(
+        self,
+        status: int,
+        chunks: list[bytes],
+        declared: str | None = None,
+        location: str | None = None,
+        encoding: str | None = None,
+    ) -> None:
         self.status_code = status
-        self.headers = {
-            name: value for name, value in (("content-length", declared), ("location", location)) if value is not None
-        }
+        given = (("content-length", declared), ("location", location), ("content-encoding", encoding))
+        self.headers = {name: value for name, value in given if value is not None}
         self._chunks = chunks
         self.read = 0
 
-    async def aiter_bytes(self):
+    async def aiter_raw(self):
         for chunk in self._chunks:
             self.read += 1
             yield chunk
+
+    def _decoded(self, *args: object, **named: object):
+        raise AssertionError("the body must never be read through a decoder")
+
+    aiter_bytes = aiter_text = aiter_lines = aread = _decoded
+
+
+ENCODINGS = [
+    "gzip",
+    "GZIP",
+    " gzip ",
+    "deflate",
+    "br",
+    "zstd",
+    "compress",
+    "x-gzip",
+    "gzip, identity",
+    "identity, gzip",
+    "stand-in",
+]
+
+
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_an_encoded_answer_is_refused_before_a_byte_of_it_is_read(encoding):
+    """A few kilobytes of gzip can decode to gigabytes. The body is small here; what matters is that it is not read
+    and nothing is decoded."""
+    import gzip
+
+    small = gzip.compress(b"\0" * 5_000_000)
+    assert len(small) < 6_000
+    response = Response(200, [small], declared=str(len(small)), encoding=encoding)
+    with pytest.raises(Unreachable) as refused:
+        drive(transport._bounded(response))
+    assert response.read == 0 and refused.value.again is False and "encoded answer" in str(refused.value)
+
+
+@pytest.mark.parametrize("encoding", [None, "", "identity", "Identity", " identity "])
+def test_an_answer_that_is_not_encoded_is_read_as_it_came(encoding):
+    import gzip
+
+    assert drive(transport._bounded(Response(200, [b'{"a":1}'], encoding=encoding))) == b'{"a":1}'
+    # Compressed bytes that do not say so are just bytes: they are handed on as they are, never expanded.
+    small = gzip.compress(b"\0" * 5_000_000)
+    assert drive(transport._bounded(Response(200, [small], encoding=encoding))) == small
+
+
+def test_one_piece_over_the_limit_is_refused_and_not_kept():
+    response = Response(200, [b"x" * (BODY_BYTES + 1), b"y"])
+    with pytest.raises(Unreachable) as refused:
+        drive(transport._bounded(response))
+    assert response.read == 1 and refused.value.again is False
+
+
+def test_the_piece_that_would_pass_the_limit_stops_the_reading():
+    response = Response(200, [b"x" * BODY_BYTES, b"y", b"z"])
+    with pytest.raises(Unreachable):
+        drive(transport._bounded(response))
+    assert response.read == 2  # the one byte too many was seen and not added; the piece after it was never taken
+
+
+@pytest.mark.parametrize("declared", ["65537", "100000", "9" * 10, "9" * 5000, "0" * 20 + "1"])
+def test_an_absurd_declared_length_is_refused_without_reading(declared):
+    response = Response(200, [b"x"], declared=declared)
+    with pytest.raises(Unreachable):
+        drive(transport._bounded(response))
+    assert response.read == 0
+
+
+@pytest.mark.parametrize("declared", ["", "seven", "-1", "²", "7.0", "0x7"])
+def test_a_declared_length_that_is_not_a_number_is_not_trusted_and_the_body_is_still_bounded(declared):
+    assert drive(transport._bounded(Response(200, [b'{"a":1}'], declared=declared))) == b'{"a":1}'
+    with pytest.raises(Unreachable):
+        drive(transport._bounded(Response(200, [b"x" * 40_000] * 3, declared=declared)))
+
+
+def test_an_answer_already_in_memory_is_bounded_too():
+    class Ready(Response):
+        is_stream_consumed = True
+
+        def __init__(self, content: bytes, encoding: str | None = None) -> None:
+            super().__init__(200, [], encoding=encoding)
+            self.content = content
+
+    assert drive(transport._bounded(Ready(b'{"a":1}'))) == b'{"a":1}'
+    with pytest.raises(Unreachable):
+        drive(transport._bounded(Ready(b"x" * (BODY_BYTES + 1))))
+    with pytest.raises(Unreachable):
+        drive(transport._bounded(Ready(b'{"a":1}', encoding="gzip")))
 
 
 @pytest.mark.parametrize("status", [300, 301, 302, 303, 307, 308, 399])

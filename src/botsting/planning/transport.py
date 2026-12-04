@@ -6,8 +6,10 @@
 - TLS is verified as httpx verifies it by default (the certificate authorities it ships with, the service's name).
   Nothing here can turn that off.
 - The credential travels in the `Authorization` header and nowhere else: never in the address.
-- A body, either way, is at most 64 KiB. An answer that declares more, or turns out to be more, is dropped before it
-  is read to the end.
+- A body, either way, is at most 64 KiB, and that bounds memory, not only what is accepted. Every request asks for
+  the answer unencoded (`Accept-Encoding: identity`); an answer in a content encoding is refused unread, because a
+  small compressed body can expand to any size; the body is read raw, never through a decoder, and reading stops at
+  the piece that would pass the limit.
 - One exchange has a total deadline. A request is sent at most three times, and every try sends the same bytes to
   the same path: a retry can therefore only ask the service again for the answer to the same request (it carries the
   same idempotency key), never for a new one.
@@ -69,7 +71,12 @@ def address(path: str) -> str:
 def headers(credential: str | None) -> dict[str, str]:
     """The headers of a request. The specification says the credential travels in a header and does not name it;
     it is sent as a bearer token in `Authorization`, here and nowhere else."""
-    made = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": f"botsting/{__version__}"}
+    made = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",  # the answer is asked for as it is: an encoded one is refused, not decoded
+        "User-Agent": f"botsting/{__version__}",
+    }
     if credential is not None:
         made["Authorization"] = f"Bearer {credential}"
     return made
@@ -102,23 +109,42 @@ class HttpsTransport:
                         return Answer(response.status_code, await _bounded(response))
         except Unreachable:
             raise
-        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError) as error:
+        except (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL, TimeoutError, OSError) as error:
             raise Unreachable(f"BotSting's planning service could not be reached ({type(error).__name__})") from None
 
 
+_TOO_LARGE = "BotSting's planning service sent an answer larger than the protocol allows"
+
+
 async def _bounded(response: object) -> bytes:
-    """The body of an answer, read only while it stays within the size limit. A redirect is refused here."""
+    """The body of an answer, in at most BODY_BYTES bytes, with nothing decoded on the way.
+
+    Refused before a byte of the body is read: a redirect; an answer in any content encoding (gzip and the like),
+    since a small encoded body can decode to any size; an answer that declares more than the limit. Then the body is
+    read as it came off the wire, never through a decoder, a piece at a time, and a piece that would take the total
+    over the limit is not added: reading stops there. So neither the bytes received nor anything made from them can
+    pass the limit. (The HTTP layer hands over pieces of at most 64 KiB.)"""
     status = response.status_code  # type: ignore[attr-defined]
+    headers = response.headers  # type: ignore[attr-defined]
     if 300 <= status < 400:
         raise Unreachable("BotSting's planning service answered with a redirect, which is never followed", again=False)
-    declared = response.headers.get("content-length", "")  # type: ignore[attr-defined]
-    if declared.isdigit() and int(declared) > BODY_BYTES:
-        raise Unreachable("BotSting's planning service sent an answer larger than the protocol allows", again=False)
+    if headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+        raise Unreachable("BotSting's planning service sent an encoded answer, which is never decoded", again=False)
+    declared = headers.get("content-length", "").strip()
+    if declared.isascii() and declared.isdigit() and (len(declared) > 9 or int(declared) > BODY_BYTES):
+        raise Unreachable(_TOO_LARGE, again=False)
+    if getattr(response, "is_stream_consumed", False):
+        # An in-memory transport (a test's) that handed over an answer already read. Nothing was decoded: an encoded
+        # answer was refused above.
+        ready = response.content  # type: ignore[attr-defined]
+        if len(ready) > BODY_BYTES:
+            raise Unreachable(_TOO_LARGE, again=False)
+        return bytes(ready)
     received = bytearray()
-    async for chunk in response.aiter_bytes():  # type: ignore[attr-defined]
-        received += chunk
-        if len(received) > BODY_BYTES:
-            raise Unreachable("BotSting's planning service sent an answer larger than the protocol allows", again=False)
+    async for piece in response.aiter_raw():  # type: ignore[attr-defined]
+        if len(piece) > BODY_BYTES - len(received):
+            raise Unreachable(_TOO_LARGE, again=False)
+        received += piece
     return bytes(received)
 
 
