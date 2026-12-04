@@ -229,8 +229,14 @@ def test_an_unusable_credential_file_stops_the_run(home):
     path = credential.default_path()
     path.parent.mkdir(parents=True)
     path.write_text("not a credential\n", encoding="ascii")
+    if os.name != "nt":
+        path.chmod(0o600)  # private, as login leaves it: what is wrong with this one is what it holds
     said = wiring.prepare(scan_arguments("--ai", "--ai-consent"))
     assert said is not None and "does not hold a credential" in said and home.transports == []
+    if os.name != "nt":
+        path.chmod(0o644)  # and one that others can read is refused for that, whatever it holds
+        said = wiring.prepare(scan_arguments("--ai", "--ai-consent"))
+        assert said is not None and "can be read by other accounts" in said and home.transports == []
 
 
 def test_a_run_that_ended_in_the_middle_of_an_action_is_mentioned_once(home, capsys):
