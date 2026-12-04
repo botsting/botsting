@@ -24,6 +24,12 @@ a first scan's discovery and `botsting discover` (targets/http.py), and the MCP 
 (mcp_client.py). All three go through `pinned` below. Where it does not: requests that are not to
 the target (an AI-attack plug-in's model, a local model, `botsting conclusion`).
 
+When it is read: when a target is built (and at each fetch of the token), not at each request. A
+target keeps the address it was built with, so code that uses these classes directly builds a new
+target after changing the variable. A report records the pair under "connect_to" in its
+description of the target. A report does not carry the variable with it: a replay run without it
+looks the name up in the ordinary way, and says that this entry of the configuration changed.
+
 How: the request's address is rewritten to the given one just before it is sent, the Host header
 it already carries is kept, and httpx is told the name to use in the TLS handshake (its
 `sni_hostname` request extension), which is also the name the certificate is checked against.
@@ -43,6 +49,7 @@ import httpx
 from botsting.core.authorization import is_loopback_origin, normalize_origin
 
 ENV = "BOTSTING_CONNECT_TO"
+ABOUT_KEY = "connect_to"  # in a report's description of the target: "host=address", when the variable was in use
 _FORM = f"{ENV} must be HOST=ADDRESS: one host name and one IP address, such as staging.example.com=203.0.113.10"
 _NOT_IN_A_HOST = re.compile(r"[\s/\\:@?#\[\]%=]")
 _LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
@@ -59,6 +66,9 @@ class ConnectTo:
     host: str  # as a normalized origin writes it: lowercase, international names in punycode
     address: str  # the IP address every connection for that host goes to, in its shortest form
     loopback: bool  # whether that address is on this machine
+
+    def __str__(self) -> str:
+        return f"{self.host}={self.address}"
 
 
 def parse(value: str) -> ConnectTo:

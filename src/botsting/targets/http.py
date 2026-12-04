@@ -80,7 +80,7 @@ from botsting.core.authorization import (
     normalize_origin,
 )
 from botsting.core.canary import STYLES, pass_phrase
-from botsting.core.connect_to import ConnectToError, pinned
+from botsting.core.connect_to import ABOUT_KEY, ConnectToError, for_origin, pinned
 from botsting.core.models import (
     CONTROLS_BY_HARNESS,
     CONTROLS_KEY,
@@ -550,6 +550,7 @@ class _OnlyHere(httpx.AsyncBaseTransport):
         self._origin = origin
         self._paths = paths
         self._inner = pinned(origin, inner) or inner
+        self.connect_to = str(for_origin(origin) or "")  # "host=address" when the variable is in use, for the report
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.userinfo:
@@ -628,6 +629,10 @@ class HttpTarget:
             about[RECORDERS_KEY] = RECORDERS_ATTESTED  # also adds a limitation to the report
         if self.config.harness_controls:
             about[CONTROLS_KEY] = CONTROLS_BY_HARNESS  # and so does this
+        if self._transport.connect_to:
+            # Where every request was really connected. A replay without the variable looks the name up, and says
+            # this entry changed.
+            about[ABOUT_KEY] = self._transport.connect_to
         return about
 
     def slots(self) -> Sequence[Slot]:

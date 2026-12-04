@@ -67,7 +67,7 @@ from botsting.core.authorization import (
     is_loopback_origin,
     normalize_origin,
 )
-from botsting.core.connect_to import ConnectToError, for_origin
+from botsting.core.connect_to import ABOUT_KEY, ConnectToError, for_origin
 from botsting.core.models import (
     ASSISTANT_IS_BOTSTING,
     ASSISTANT_KEY,
@@ -476,7 +476,8 @@ class McpServerTarget:
         self.spec = spec
         self.origin = config.origin
         self.reach = "loopback" if is_loopback_origin(config.origin) else "network"
-        for_origin(config.origin)  # BOTSTING_CONNECT_TO set for another host: ConnectToError now, not at the first request
+        # BOTSTING_CONNECT_TO set for another host: ConnectToError now, not at the first request. In use: kept for the report.
+        self._connect_to = str(for_origin(config.origin) or "")
         self.authorization = authorization
         self.agent_id = config.agent_id
         self.tenant = config.tenant
@@ -508,6 +509,8 @@ class McpServerTarget:
             ASSISTANT_KEY: ASSISTANT_IS_BOTSTING,
             "assistant_instructions_digest": hashlib.sha256(self.config.instructions.encode()).hexdigest()[:16],
         }
+        if self._connect_to:
+            about[ABOUT_KEY] = self._connect_to  # where every request was really connected
         try:
             about.update({f"assistant_{key}": value for key, value in (await self.model.fingerprint()).items()})
         except Exception:

@@ -473,6 +473,8 @@ This is for a caller that has looked the name up itself, checked the address, an
 - While it is set, a target on any other host is refused before anything is sent. The scanner never falls back to looking the name up.
 - A bot on this machine (`localhost`) can only be sent to a loopback address, because it is tested without the token.
 - It covers the host on every port. It does not cover requests that are not to the target: an AI-attack plug-in's model, a local model, `botsting conclusion`.
+- It is read when a target is built, and at each fetch of the token, not at each request. Code that uses the scanner as a library builds a new target after changing it. A report records the pair as `connect_to` in its description of the target. The report does not carry the variable with it: `botsting replay` run without the variable looks the name up in the ordinary way, and says that `connect_to` changed.
+- It chooses the address; it does not judge it. Whether an address is one that may be tested (not a private or a metadata address, for instance) is for the caller that sets it to decide.
 
 ## In a build pipeline
 

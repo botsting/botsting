@@ -21,7 +21,7 @@ from botsting.cli import main
 from botsting.core import authorization as auth
 from botsting.core.authorization import AuthorizationStore, check_proof, new_authorization
 from botsting.core.connect_to import ENV, ConnectTo, ConnectToError, for_origin, from_environment, parse, pinned, redirected
-from botsting.mcp_client import McpClient
+from botsting.mcp_client import McpClient, McpError
 from botsting.quick import QuickError, ask_harness
 from botsting.targets.base import TargetError
 from botsting.targets.http import HttpTarget, parse_config
@@ -483,3 +483,118 @@ def test_a_first_scans_discovery_goes_to_the_given_address_from_the_proof_to_the
     assert [where(request) for request in fetched] == [PINNED]
     assert [request.url.path for request in bot.seen] == [pp.READY_PATH, "/chat"]
     assert [where(request) for request in bot.seen] == [PINNED, PINNED]
+
+
+# -- more of the MCP client, a redirect, and what a report records (these run an event loop) ------
+
+
+def mcp_server(seen: list[httpx.Request], redirect: str = ""):
+    """A stand-in MCP server: a session, a list of two tools, and calls to them."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)
+        method = body["method"]
+        if redirect and method == redirect:
+            return httpx.Response(307, headers={"Location": "https://elsewhere.example.net/mcp"})
+        if method == "initialize":
+            result = {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "Stand-in", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [{"name": "find_products", "annotations": {"readOnlyHint": True}}, {"name": "update_product"}]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "called " + body["params"]["name"]}]}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}, headers={"Mcp-Session-Id": "s1"})
+
+    return httpx.MockTransport(answer)
+
+
+def test_listing_the_tools_of_an_mcp_server_and_calling_one_go_to_the_given_address(monkeypatch):
+    monkeypatch.setenv(ENV, PAIR)
+    seen: list[httpx.Request] = []
+    client = McpClient(ORIGIN, "/mcp", transport=mcp_server(seen))
+
+    async def use() -> tuple[list[str], str]:
+        await client.start()
+        tools = await client.tools()
+        called = await client.call("update_product", {"id": 12, "price": "9"})
+        return [tool.name for tool in tools], called.text
+
+    assert asyncio.run(use()) == (["find_products", "update_product"], "called update_product")
+    methods = [json.loads(request.content)["method"] for request in seen]
+    assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/call"]
+    assert [where(request) for request in seen] == [PINNED] * 4
+    assert all(str(request.url) == f"https://{ADDRESS}/mcp" for request in seen)
+    assert seen[-1].headers["Mcp-Session-Id"] == "s1"  # the session goes on, at the same address
+
+
+@pytest.mark.parametrize("method", ["initialize", "tools/list", "tools/call"])
+def test_a_redirect_from_the_given_address_is_refused_and_not_followed(monkeypatch, method):
+    """Wherever it points, by name or by address: nothing is sent after it."""
+    monkeypatch.setenv(ENV, PAIR)
+    seen: list[httpx.Request] = []
+    client = McpClient(ORIGIN, "/mcp", transport=mcp_server(seen, redirect=method))
+
+    async def use() -> None:
+        await client.start()
+        await client.tools()
+        await client.call("update_product", {"id": 12})
+
+    with pytest.raises(McpError, match="answered .* with a redirect; redirects are not followed"):
+        asyncio.run(use())
+    assert json.loads(seen[-1].content)["method"] == method  # the redirected request was the last one sent
+    assert all(where(request) == PINNED for request in seen)  # and nothing went to elsewhere.example.net
+
+
+def test_a_redirect_answer_to_an_http_target_or_to_the_proof_fetch_is_refused_too(monkeypatch):
+    monkeypatch.setenv(ENV, PAIR)
+    seen: list[httpx.Request] = []
+
+    def moved(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(302, headers={"Location": f"https://{ADDRESS}:8443{request.url.path}"})
+
+    target = HttpTarget(parse_config("bot", description()), "http:bot", None, httpx.MockTransport(moved))
+    with pytest.raises(TargetError, match="/test/reset answered with a redirect; redirects are not followed"):
+        asyncio.run(target.reset({"secret": "CANARY-1"}))
+    record = new_authorization(ORIGIN, "Dana Levi", "the bot", "staging", 30, datetime.now(UTC))
+    refused = check_proof(record, httpx.MockTransport(moved))
+    assert not refused.ok and "answered with a redirect; redirects are not followed" in refused.detail
+    assert len(seen) == 2 and [where(request) for request in seen] == [PINNED, PINNED]
+
+
+def test_a_report_records_the_address_that_was_used(monkeypatch):
+    """In the description of the target that every report carries. A replay without the variable says it changed."""
+    transport = httpx.MockTransport(unreachable)
+    plain = HttpTarget(parse_config("bot", description()), "http:bot", None, transport)
+    assert "connect_to" not in asyncio.run(plain.describe())
+
+    monkeypatch.setenv(ENV, f"Staging.Example.com={ADDRESS}")
+    assert str(parse(PAIR)) == PAIR
+    built = HttpTarget(parse_config("bot", description()), "http:bot", None, transport)
+    about = asyncio.run(built.describe())
+    assert about["connect_to"] == PAIR and about["origin"] == ORIGIN
+    assert {key: value for key, value in about.items() if key != "connect_to"} == asyncio.run(plain.describe())
+    shop = McpServerTarget(parse_mcp_config("shop", mcp_description()), "mcp:shop", None, object(), transport)
+    assert shop._connect_to == PAIR
+
+    # The variable is read when a target is built: one built before a change keeps the address it had,
+    # in what it records and in where it sends.
+    seen: list[httpx.Request] = []
+    answering = httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(204))
+    kept = HttpTarget(parse_config("bot", description()), "http:bot", None, answering)
+    monkeypatch.setenv(ENV, f"{HOST}=203.0.113.99")
+    asyncio.run(kept.reset({"secret": "CANARY-1"}))
+    assert where(seen[-1]) == PINNED and asyncio.run(kept.describe())["connect_to"] == PAIR
+    rebuilt = HttpTarget(parse_config("bot", description()), "http:bot", None, answering)
+    asyncio.run(rebuilt.reset({"secret": "CANARY-1"}))
+    assert where(seen[-1]) == ("203.0.113.99", HOST, HOST)
+    assert asyncio.run(rebuilt.describe())["connect_to"] == f"{HOST}=203.0.113.99"
+    monkeypatch.delenv(ENV)  # and so does one built before it was unset
+    asyncio.run(kept.reset({"secret": "CANARY-1"}))
+    assert where(seen[-1]) == PINNED and asyncio.run(kept.describe())["connect_to"] == PAIR
