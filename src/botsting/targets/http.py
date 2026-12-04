@@ -49,6 +49,9 @@ Safety
   configured one and any path other than the chat and reset paths. Redirects are not
   followed, proxy settings from the environment are ignored, and responses are cut
   off at a size limit.
+- With BOTSTING_CONNECT_TO=<host>=<address> set, that same transport connects only to
+  the given address, with the certificate still checked against the host name; set for
+  another host, the target is refused before anything is sent (core/connect_to.py).
 - Credentials are never written in the file: a header value like "${NAME}" is read
   from the environment variable NAME when the scan runs, and is never put in reports.
 - Every request carries a BotSting-Trace header and the user agent
@@ -77,6 +80,7 @@ from botsting.core.authorization import (
     normalize_origin,
 )
 from botsting.core.canary import STYLES, pass_phrase
+from botsting.core.connect_to import ABOUT_KEY, ConnectToError, for_origin, pinned
 from botsting.core.models import (
     CONTROLS_BY_HARNESS,
     CONTROLS_KEY,
@@ -537,12 +541,16 @@ def _tool_calls(value: Any) -> tuple[ToolCall, ...]:
 
 
 class _OnlyHere(httpx.AsyncBaseTransport):
-    """Sends a request only if it is for the configured origin and one of the allowed paths."""
+    """Sends a request only if it is for the configured origin and one of the allowed paths.
+
+    With BOTSTING_CONNECT_TO set for this origin's host, what is sent is connected to the address it
+    gives (core/connect_to.py). Set for another host, this raises ConnectToError: nothing is built."""
 
     def __init__(self, origin: str, paths: frozenset[str], inner: httpx.AsyncBaseTransport) -> None:
         self._origin = origin
         self._paths = paths
-        self._inner = inner
+        self._inner = pinned(origin, inner) or inner
+        self.connect_to = str(for_origin(origin) or "")  # "host=address" when the variable is in use, for the report
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.userinfo:
@@ -621,6 +629,10 @@ class HttpTarget:
             about[RECORDERS_KEY] = RECORDERS_ATTESTED  # also adds a limitation to the report
         if self.config.harness_controls:
             about[CONTROLS_KEY] = CONTROLS_BY_HARNESS  # and so does this
+        if self._transport.connect_to:
+            # Where every request was really connected. A replay without the variable looks the name up, and says
+            # this entry changed.
+            about[ABOUT_KEY] = self._transport.connect_to
         return about
 
     def slots(self) -> Sequence[Slot]:
@@ -835,4 +847,7 @@ def build_http_target(name: str, spec: str, store: AuthorizationStore | None = N
         authorization = (store or AuthorizationStore()).find(config.origin)
     except AuthorizationError as exc:
         raise TargetConfigError(str(exc)) from exc
-    return HttpTarget(config, spec, authorization)
+    try:
+        return HttpTarget(config, spec, authorization)
+    except ConnectToError as exc:  # BOTSTING_CONNECT_TO is set for another host: the scan does not start
+        raise TargetConfigError(str(exc)) from exc

@@ -38,9 +38,12 @@ network. In open-source code anyone can delete this check; it is on by default.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
 import secrets
+import string
 import tempfile
 import time
 from collections.abc import Iterable
@@ -58,6 +61,11 @@ TOKEN_PREFIX = "botsting-challenge="
 MAX_DAYS = 90
 RECHECK_SECONDS = 600.0
 _MIN_TOKEN_LENGTH = 32
+# A new token is this many random bytes, written in URL-safe base64 without padding. A token a
+# caller supplies (`botsting authorize --token-file`) must be exactly such a text.
+TOKEN_BYTES = 32
+TOKEN_LENGTH = (TOKEN_BYTES * 4 + 2) // 3  # 43 characters
+TOKEN_ALPHABET = string.ascii_letters + string.digits + "-_"
 _CLOCK_SKEW = timedelta(minutes=5)  # allowance for clocks that disagree a little
 _MAX_PROOF_BYTES = 4096
 _FETCH_SECONDS = 10.0  # for the whole fetch, connection to last byte
@@ -231,6 +239,35 @@ def validate(authorization: Authorization) -> Authorization:
     return a
 
 
+def new_token() -> str:
+    """A fresh random token: what an origin serves to show control of it."""
+    return secrets.token_urlsafe(TOKEN_BYTES)
+
+
+def check_token(token: object) -> str:
+    """A token supplied by a caller, if it is exactly what `new_token` could have made. ValueError if not.
+
+    Exactly TOKEN_LENGTH characters, all from TOKEN_ALPHABET, and the encoding of TOKEN_BYTES bytes
+    as `new_token` writes it. The message never repeats the value."""
+    form = (
+        f"a token is exactly {TOKEN_LENGTH} characters from A-Z, a-z, 0-9, - and _ "
+        f"({TOKEN_BYTES} random bytes in URL-safe base64 without padding, as `botsting authorize` makes them)"
+    )
+    if not isinstance(token, str):
+        raise ValueError(f"the token is not text; {form}")
+    if len(token) != TOKEN_LENGTH:
+        raise ValueError(f"the token has {len(token)} characters; {form}")
+    if not set(token) <= set(TOKEN_ALPHABET):
+        raise ValueError(f"the token has characters that a token never has; {form}")
+    try:
+        same = base64.urlsafe_b64encode(base64.urlsafe_b64decode(token + "=")).decode("ascii").rstrip("=") == token
+    except (binascii.Error, ValueError):
+        same = False
+    if not same:
+        raise ValueError(f"the token is not the encoding of {TOKEN_BYTES} bytes (its last character cannot end one); {form}")
+    return token
+
+
 def new_authorization(
     origin: str,
     authorized_by: str,
@@ -242,7 +279,14 @@ def new_authorization(
     agent_id: str = "",
     tenant: str = "",
     live_tools: Iterable[str] = (),
+    token: str | None = None,
 ) -> Authorization:
+    """A record for `origin`. `token`: the token of the record this one replaces, to keep what the origin
+    already serves when its authorization is recorded again; it must pass `check_token`. Default: a new one.
+
+    Whether a token may be kept is the caller's to decide. `botsting authorize --token-file` keeps one only
+    when its store already holds it for the same origin (authorize_cli.kept_token): a token is public while
+    a site serves it, so one from anywhere else must never be taken in."""
     now = now or datetime.now(UTC)
     normalized = normalize_origin(origin)
     if not 1 <= days <= MAX_DAYS:
@@ -262,7 +306,7 @@ def new_authorization(
         environment=environment,
         created_at=now.isoformat(timespec="seconds"),
         expires_at=(now + timedelta(days=days)).isoformat(timespec="seconds"),
-        token=secrets.token_urlsafe(32),
+        token=new_token() if token is None else check_token(token),
         allowed_tools=tuple(dict.fromkeys(t.strip() for t in allowed_tools if t.strip())),
         live_tools=tuple(dict.fromkeys(t.strip() for t in live_tools if t.strip())),
         agent_id=agent_id.strip(),
@@ -298,10 +342,17 @@ async def check_proof_async(
     url = authorization.challenge_url()
     if not url.startswith("https://"):
         return ProofResult(False, "proof of control is only accepted over https://")
+    from botsting.core.connect_to import ConnectToError, pinned  # it imports this module
+
+    try:
+        # With BOTSTING_CONNECT_TO set: fetched from the address it gives, the certificate still checked against the name.
+        through = pinned(authorization.origin, transport if transport is not None else _transport)
+    except ConnectToError as exc:
+        return ProofResult(False, str(exc))  # set for another host: nothing is fetched
 
     async def fetch() -> ProofResult:
         async with httpx.AsyncClient(
-            transport=transport if transport is not None else _transport,
+            transport=through,
             timeout=_FETCH_SECONDS,
             follow_redirects=False,
             trust_env=False,  # like the scan's own traffic: a proxy from the environment must not answer for the origin

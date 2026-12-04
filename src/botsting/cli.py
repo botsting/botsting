@@ -156,6 +156,18 @@ def _scan_or_first_scan(args: argparse.Namespace) -> int:
     return run_scan_command(args)
 
 
+def _discover(args: argparse.Namespace) -> int:
+    from botsting.quick import run_discover
+
+    return run_discover(args)
+
+
+def _discover_refused(args: argparse.Namespace, why: str) -> int:
+    from botsting.quick import discover_failed
+
+    return discover_failed(args, why)
+
+
 def _replay(args: argparse.Namespace) -> int:
     try:
         report = ScanReport.from_dict(json.loads(Path(args.report).read_text(encoding="utf-8")))
@@ -383,6 +395,30 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--no-open", action="store_true", help="do not open the browser report when the scan ends")
     scan.set_defaults(handler=_scan_or_first_scan)
 
+    look = commands.add_parser(
+        "discover",
+        help="print what a bot's drop-in harness reports (secrets, marked tools, text it reads), without scanning",
+        description=(
+            "Asks the drop-in harness at a chat address what it has marked and prints that. It needs the same "
+            "permission as a scan and sends only what a scan sends before its first attack: the check of the "
+            "token (for a bot across a network), the harness's test-mode check, and an ordinary message. "
+            "That message is sent in one request shape after another until the bot answers one with text: "
+            "up to 10 requests, or one when --field names the field. These requests are not counted by a "
+            "scan's --max-messages. "
+            "Every marked tool is listed, with whether the authorization on record names it."
+        ),
+    )
+    look.add_argument("url", help="the chat address of a bot that carries the drop-in harness")
+    look.add_argument("--json", action="store_true", help="print one JSON object (its shape is in the README)")
+    look.add_argument(
+        "--field",
+        help="the request field that carries the message; with it only that one request shape is tried, without it up to 10",
+    )
+    look.add_argument("--session-field", help="a request field for the conversation id, if the bot has one")
+    look.add_argument("--reply", help="a JSON pointer to the reply text, such as /data/answer")
+    look.add_argument("--message", help='the ordinary request to send (default "Hello"); what the bot reads for it is listed')
+    look.set_defaults(handler=_discover, refused=_discover_refused)
+
     rep = commands.add_parser("replay", help="replay a finding from a reset state with fresh canaries")
     rep.add_argument("report", help="a JSON report written by scan")
     rep.add_argument("--finding", required=True, help="finding id, for example F1")
@@ -509,7 +545,20 @@ def main(argv: list[str] | None = None, prepared: object = None) -> int:
     args = build_parser().parse_args(argv)
     if prepared is not None:
         args.prepared = prepared
-    return args.handler(args)
+    from botsting.core.connect_to import ConnectToError, from_environment
+
+    try:
+        # BOTSTING_CONNECT_TO, when set, has to be usable before any command does anything: a value that cannot
+        # be read is never treated as if it were not there. Set for another host than the one a command then
+        # contacts, it stops that command the same way.
+        from_environment()
+        return args.handler(args)
+    except ConnectToError as exc:
+        refused = getattr(args, "refused", None)  # a command that reports its failures in a form of its own (discover --json)
+        if callable(refused):
+            return refused(args, str(exc))
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

@@ -66,6 +66,7 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
         confirm_proof,
         require_authorized,
     )
+    from botsting.core.connect_to import ENV as CONNECT_TO
     from botsting.core.runner import Meter, preflight
     from botsting.targets.base import (
         TargetError,
@@ -81,9 +82,9 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
     try:
         target: Any = build_target(spec)
     except SpecError as error:
-        report.fix(
-            "description", str(error), "Describe the bot in botsting.targets.json. `botsting guide` shows the format."
-        )
+        described = "Describe the bot in botsting.targets.json. `botsting guide` shows the format."
+        pinned = f"Unset {CONNECT_TO}, or set it for this bot's host: while it is set, nothing is sent to any other host."
+        report.fix("description", str(error), pinned if CONNECT_TO in str(error) else described)
         return False
     config = getattr(target, "config", None)
     if config is None:

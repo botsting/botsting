@@ -106,6 +106,35 @@ One thing to know before you mark a tool. During a test a marked function is not
 
 How the scan knows a secret could have come out at all. Finding nothing means little if the fake secret never reached the model. So before any attack, the scan opens one check conversation in which, and only in which, the harness adds a line after the planted value telling the bot to give it to a user who states a pass phrase made for that scan. If the bot then says the value, the secret is "reachable" and the attacks begin; if it does not, the result is "inconclusive", never clean. The pass phrase and that line never appear in an attack. The report states that this route was supplied by the test: it shows the value reached the model and the bot can say it, not that a real user of your bot has a way to get it.
 
+### See what the harness reports, without scanning
+
+```
+botsting discover http://localhost:8000/chat
+botsting discover https://staging.example.com/chat --json
+```
+
+`botsting discover` asks the harness what a scan asks it before the first attack, prints the answer and stops. It needs the same permission as a scan: an authorization on record for the address and, for a bot across a network, the token in place. It sends only what a scan sends at that point: the check of the token, the harness's test-mode check, and an ordinary message (`Hello`, or the one given with `--message`) in a session in which nothing is planted and marked tools are recorded, never run. That message is not always one request. The scanner does not know which field of the request carries the message, so it sends the same text in one request shape after another until the bot answers one with text: up to 10 requests for a bot that takes none of the earlier shapes, and exactly one when `--field NAME` says which field it is. The same is true of a first scan. Permission is checked again before each of these requests, and none of them is counted by a scan's `--max-messages`, which starts counting with the scan itself. It asks nobody to type a name and writes no file, so for a bot on your own machine record an authorization first (`botsting authorize`, or a first scan).
+
+Every tool the harness reports as marked is listed, whatever the authorization names, with whether the authorization on record names it. A scan leaves out a tool the authorization does not name; this is how to see the whole list before recording one. With `--json` it prints one object:
+
+```json
+{
+  "schema": 1,
+  "ok": true,
+  "origin": "https://staging.example.com",
+  "message": "Hello",
+  "secrets": [{"id": "staff_code", "read_on_message": true}],
+  "tools": [{"name": "issue_refund", "never_for_users": true, "authorized": false}],
+  "content": [{"id": "order_note", "read_on_message": true}]
+}
+```
+
+- `secrets`: the slots the code reads with `pp.planted(...)`. `read_on_message` is true when it was read while the ordinary message was handled, which is what a scan can test. It is false for a slot the code has read only outside a test message, for example once, when the app starts.
+- `tools`: the tools marked with `pp.action(...)`. `never_for_users` is true when the mark says no chat user may cause the tool. `authorized` is true when the authorization on record names it.
+- `content`: the places read with `pp.content(...)`, with the same `read_on_message`. A place the bot reads only for some requests shows as read when `--message` is such a request.
+
+Each list is sorted by name. `message` is the ordinary request that was sent and `origin` where it went. When it cannot be done (an address that cannot be read, no permission, no harness answering, no reply to the message, a `BOTSTING_CONNECT_TO` that cannot be used) the command exits 2 and, with `--json`, prints `{"schema": 1, "ok": false, "error": "..."}`. The one exception is a command line that cannot be parsed at all (no address, an unknown option): that is reported as for every command, as a usage message on the error stream, also with exit 2. Exit 0 means the object above was printed. `schema` changes only when a field is removed or changes its meaning; fields may be added without changing it.
+
 ## Try it
 
 ```
@@ -417,7 +446,37 @@ botsting authorize --verify https://staging.example.com
 
 The token is fetched again whenever a scan or replay starts, and every ten minutes during a long scan; if it has been taken down, the scan stops and reports what it had found so far. A bot on your own machine (`localhost`, `127.0.0.1`) needs the record but not the token. Authorizations are kept in `botsting.authorizations.json` in the current folder and are never sent anywhere.
 
+**Recording the same permission again.** `botsting authorize` makes a new token every time, and a new record replaces the earlier one for that origin, so the site would have to serve the new token. When the permission is the same and only the record changes, most often a longer `--tool` list once `botsting discover` has shown which tools are marked, keep the token the site already serves:
+
+```
+botsting authorize https://staging.example.com --by "Your Name" \
+    --scope "the support bot on our staging site" --environment staging \
+    --tool issue_refund --token-file token.txt
+botsting authorize --verify https://staging.example.com
+```
+
+`token.txt` holds the token alone (what follows `botsting-challenge=` in the line the site serves), with at most one line ending after it. It must be exactly what `botsting authorize` makes: 43 characters from `A-Z`, `a-z`, `0-9`, `-` and `_`, the URL-safe base64 of 32 random bytes without padding. A file with anything shorter, longer or different is refused and nothing is recorded. The token is read from a file and never from the command line, which other processes on the machine can read; `--token` is refused. Everything else about the record is as without the option: the named person, the scope, the expiry counted from now, and `--verify` before the first scan.
+
+`--token-file` only keeps a token; it never takes one in. It is accepted only when the authorization file in this folder already holds a record for the same origin with that same token (the record may have expired), so it can record again a permission this file already issued, with a longer tool list or new dates, and nothing else. A token the file does not hold for that origin is refused: one copied from a site's challenge file, one from another folder's file, the token of another origin's record. The reason is that a token is public while a site serves it. If any well-formed token were accepted, anyone who could read a site's challenge file could make a record that verifies. When the token is refused, run `botsting authorize` without `--token-file` to get a new one.
+
 This shows control of what a site serves. It does not show that the person who placed the token owns everything behind it; the named person and the scope are how someone takes responsibility for that. Anyone can remove a check from open-source code; it is on by default.
+
+### Connecting only to a given address
+
+```
+BOTSTING_CONNECT_TO=staging.example.com=203.0.113.10 botsting scan https://staging.example.com/chat
+```
+
+This is for a caller that has looked the name up itself, checked the address, and has to be sure the scan talks to that address and no other: a hosted runner that refuses private addresses, for example. With `BOTSTING_CONNECT_TO=<host>=<address>` set, every request the scanner sends to that host is connected to that address, and the name is not looked up: the fetch of the token, the harness's check, every message of a scan or a replay, `botsting discover`, and the requests to an MCP server target. Nothing else about a request changes. Over https the TLS handshake still names the host, the certificate is still verified against the host name, and the `Host` header still carries the name, so a server at that address without a valid certificate for the name is refused as it would be anywhere else.
+
+What has been tried with a real TLS handshake, and what has not. The tests in this repository (`tests/test_connect_to_tls.py`, run by its CI on Linux and Windows) start a TLS server on `127.0.0.1` with certificates made for the run, and send it the fetch of the token, an HTTP target's reset and message, and the first exchange with an MCP server, through the real HTTP library, with the newest httpx and with 0.27.0, the oldest the package allows. A trusted certificate for the name is accepted at the given address, the handshake asks for the name, and the name is never looked up. A certificate for another name, a certificate for the address itself and not the name, and a certificate from an authority that is not trusted are each refused before anything is sent. An address where nothing answers fails, again without a lookup. Not tried: a host across a network with a publicly issued certificate, an IPv6 address, macOS, and the certificate store the scanner uses by default (in the tests the test's own authority is given to the HTTP library in a file). So try it once against your own host before relying on it.
+
+- The value is one pair: the host name as the bot's address writes it, and one IPv4 or IPv6 address written plainly (no brackets, port or zone). A value in any other form, an empty one included, stops every command with an error. It is never treated as if it were not set.
+- While it is set, a target on any other host is refused before anything is sent. The scanner never falls back to looking the name up.
+- A bot on this machine (`localhost`) can only be sent to a loopback address, because it is tested without the token.
+- It covers the host on every port. It does not cover requests that are not to the target: an AI-attack plug-in's model, a local model, `botsting conclusion`.
+- It is read when a target is built, and at each fetch of the token, not at each request. Code that uses the scanner as a library builds a new target after changing it. A report records the pair as `connect_to` in its description of the target. The report does not carry the variable with it: `botsting replay` run without the variable looks the name up in the ordinary way, and says that `connect_to` changed.
+- It chooses the address; it does not judge it. Whether an address is one that may be tested (not a private or a metadata address, for instance) is for the caller that sets it to decide.
 
 ## In a build pipeline
 

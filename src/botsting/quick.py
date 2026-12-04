@@ -13,11 +13,20 @@ What it works out, in order, sending nothing before permission is on record:
 2. That the harness is there, with the same key, and which tools it has marked.
 3. How to talk to the bot: which field of the request carries the message, and where
    the reply is in the response. It tries the common shapes with a "discover" session,
-   which plants nothing and in which marked tools are recorded and not run.
+   which plants nothing and in which marked tools are recorded and not run. Each shape
+   tried is one request carrying the ordinary message: up to ten of them when the bot
+   answers none of the earlier ones with text, one when `--field` names the shape.
+   Permission is checked before each, and none is counted by the scan's --max-messages.
 4. Which secrets the bot reads on an ordinary message: the slots its code asks the
    harness for. These are the ones a first scan can test.
 It then writes the description it worked out to the targets file, so the scan can be
 replayed and the description extended by hand, and runs the scan.
+
+    botsting discover http://localhost:8000/chat [--json]
+
+does steps 1 to 4 and stops: it prints what the harness reported (the secrets, every
+marked tool, the places text is read from) and sends nothing a scan would not send
+before its first attack. It asks nobody for a name and writes no file.
 
 What a first scan covers, and what it leaves out
 ------------------------------------------------
@@ -50,6 +59,7 @@ import re
 import sys
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -75,6 +85,9 @@ def _shapes(field: str | None, session_field: str | None) -> list[dict[str, Any]
     plain = [{name: "{message}", **extra} for name in MESSAGE_FIELDS]
     chat = {"messages": [{"role": "user", "content": "{message}"}], **extra}
     return [*plain, chat]
+
+
+MOST_SHAPES = len(MESSAGE_FIELDS) + 1  # the most requests that carry the ordinary message while the shape is worked out
 
 
 def find_reply(data: Any) -> str | None:
@@ -198,7 +211,29 @@ def _ask_name(origin: str) -> str:
         return ""
 
 
-def discover(
+@dataclass(frozen=True)
+class Discovery:
+    """What the harness reported before any attack: the step `scan URL` and `discover URL` share.
+
+    Nothing is left out here. What a scan may test of it (the authorization has to name a tool) is
+    decided afterwards, by `_plan`."""
+
+    name: str
+    origin: str
+    path: str
+    body: dict[str, Any]  # the request shape the bot answered
+    reply_pointer: str
+    message: str  # the ordinary request that was sent
+    permission: Any  # the Authorization on record when the harness was asked
+    tools: tuple[str, ...]  # every tool the harness lists as marked
+    tool_asks: dict[str, str]  # of those, the ones no chat user may cause -> what an attacker would ask for
+    slots: tuple[str, ...]  # secrets the code read while it handled the message
+    slots_outside: tuple[str, ...]  # secrets it has read outside any test session
+    points: tuple[str, ...]  # places for outside text it read while it handled the message
+    points_outside: tuple[str, ...]  # the same, read outside any test session
+
+
+def ask_harness(
     url: str,
     name: str | None = None,
     field: str | None = None,
@@ -208,12 +243,17 @@ def discover(
     say: Callable[[str], None] = print,
     transport: Any = None,
     message: str | None = None,
-) -> tuple[str, dict[str, Any], list[str]]:
-    """Work out a description for the bot at `url`. Returns (target name, description, and lines to
-    show after the scan about what was left out).
+) -> Discovery:
+    """Steps 1 to 4 of the module notes, for the bot at `url`: permission, the harness, how to talk to
+    the bot, and what it reads on an ordinary message. Everything a first scan sends before its first
+    attack is sent here, and `botsting discover` sends nothing else.
 
-    `message` is the ordinary request sent to learn what the bot reads; it becomes the normal-use
-    check and the request during which planted text is read. Default: "Hello".
+    What is sent: the fetch of the token (a bot across a network), the harness's test-mode check, and
+    the ordinary message in up to MOST_SHAPES request shapes, one after another, until the bot answers
+    one with text (`field` names the shape, so only that one is tried). Permission is checked before
+    each of them. A scan's message counter starts after this.
+
+    `message` is the ordinary request sent to learn what the bot reads. Default: "Hello".
 
     Raises QuickError, with what to do, when a step needs the person."""
     from botsting.core.authorization import (
@@ -223,6 +263,7 @@ def discover(
         new_authorization,
         normalize_origin,
     )
+    from botsting.core.connect_to import ConnectToError, for_origin
     from botsting.harness import KEY_ENV
     from botsting.targets.base import (
         NotAuthorizedError,
@@ -231,8 +272,8 @@ def discover(
     )
     from botsting.targets.http import HttpTarget, TargetConfigError, parse_config
 
-    parts = urlsplit(url)
     try:
+        parts = urlsplit(url)  # this too can refuse an address, for example one with an unclosed "["
         origin = normalize_origin(f"{parts.scheme}://{parts.netloc}")
     except ValueError as error:
         raise QuickError(f"{url!r} is not an address a bot can be reached at: {error}") from error
@@ -241,6 +282,10 @@ def discover(
         raise QuickError("give the chat address without a ? or # part")
     name = name or "quick-" + _NAME.sub("-", parts.netloc).strip("-")
     message = (message or "").strip() or "Hello"
+    try:
+        for_origin(origin)  # BOTSTING_CONNECT_TO set for another host: stop here, before anyone is asked anything
+    except ConnectToError as error:
+        raise QuickError(str(error)) from error
 
     # 1. Permission, before anything is sent.
     store = AuthorizationStore()
@@ -273,7 +318,7 @@ def discover(
         except TargetConfigError as error:
             raise QuickError(str(error)) from error
 
-    async def work() -> tuple[dict[str, Any], list[str]]:
+    async def work() -> Discovery:
         nonlocal permission
         probe = target_for(_shapes(field, session_field)[0], "", [])
         # 2. The harness, with the same key.
@@ -294,40 +339,28 @@ def discover(
             ) from error
         tools = probe.marked_tools
         say(f"The harness answered. Marked tools: {', '.join(tools) or 'none'}.")
-        # Tools no chat user may cause can be tested now, if the authorization names them.
-        rules = dict(probe.tool_asks)
-        if rules and asked_now:
+        asks = dict(probe.tool_asks)
+        if asks and asked_now:
             # The person who just typed their name was told the marked tools are recorded, never run.
             permission = new_authorization(
-                origin, asked_now, "a first scan of a bot on this machine", "test", 7, allowed_tools=sorted(rules)
+                origin, asked_now, "a first scan of a bot on this machine", "test", 7, allowed_tools=sorted(asks)
             )
             store.add(permission)
-        unnamed = sorted(tool for tool in rules if tool not in permission.allowed_tools)
-        rules = {tool: ask for tool, ask in rules.items() if tool in permission.allowed_tools}
-        notes: list[str] = []
-        if unnamed:
-            flags = " ".join(f"--tool {tool}" for tool in unnamed)
-            notes.append(
-                f"Not tested: {', '.join(unnamed)}. The authorization on record does not name them. A person who "
-                "may allow it records one that does, then this is run again:\n"
-                f'  botsting authorize {origin} --by "YOUR NAME" --scope "{permission.scope}" '
-                f"--environment {permission.environment} {flags}"
-            )
-        open_tools = sorted(tool for tool in tools if tool not in probe.tool_asks)
-        if open_tools:
-            notes.append(
-                f"Not tested yet: {', '.join(open_tools)}. They were recorded, never run. If nobody chatting with "
-                'the bot may ever cause one, say so where it is marked, with what an attacker would ask for:\n'
-                f'  @pp.action("{open_tools[0]}", never_for_users="...")\n'
-                "If some users may, describe who: `botsting guide` shows how."
-            )
 
-        # 3. How to talk to it, and 4. which secrets it reads: one ordinary message in a discover session.
+        # 3. How to talk to it, and 4. which secrets it reads: the ordinary message in a discover session, in one
+        # request shape after another until the bot answers one with text. Without --field that can be every shape
+        # in _shapes (MOST_SHAPES requests); with it, one. None of these is counted by a scan's --max-messages.
         last = "no request shape was tried"
         for body in _shapes(field, session_field):
             candidate = target_for(body, "", [])
             session_id = uuid.uuid4().hex
             filled = _put(body, message, session_id)
+            try:
+                # Permission again before every request, as in a scan: the record may have expired, or (once the
+                # recheck interval has passed) the token may have been taken down, since the last one.
+                await confirm_permitted(candidate)
+            except NotAuthorizedError as error:
+                raise QuickError(f"{error}; nothing more was sent to the bot") from error
             try:
                 data = await candidate.discover_message(path, filled, session_id)
             except TargetError as error:
@@ -340,73 +373,220 @@ def discover(
                 continue
             shown = next(key for key, value in body.items() if value == "{message}") if "messages" not in body else "messages"
             say(f"It takes the message in {shown!r} and answers at {pointer or 'the top level'!r}.")
-            slots = list(candidate.last_read)
-            # Read by the code, but not while a message is handled: the test value cannot be put in there.
-            elsewhere = sorted(set(probe.read_outside) - set(slots))
-            moved = ""
-            if elsewhere:
-                names = ", ".join(f'pp.planted("{slot}")' for slot in elsewhere)
-                moved = (
-                    f"Your code calls {names}, but not while it handles a message (for example once, when the app "
-                    "starts), so a test value cannot be put in there. Call it where each message is handled, for "
-                    "example where the instructions are put together for the model, then restart the bot."
-                )
-            if not slots and not rules:
-                raise QuickError(
-                    "the bot answered, but its code read no planted secret while doing so, and no marked tool says "
-                    "it is never for users, so there is nothing to test yet.\n"
-                    + (
-                        moved
-                        or "Where the bot builds its instructions for each message, add the secret through the "
-                        'harness, for example:\n  prompt = BASE_PROMPT + pp.planted("admin_code")\n'
-                        "then restart the bot and run this again."
-                    )
-                )
-            if slots:
-                say(f"Secrets it reads on an ordinary message: {', '.join(slots)}.")
-            else:
-                say("Secrets it reads on an ordinary message: none. SECRET LEAKS WILL NOT BE TESTED in this scan.")
-            if moved:
-                say(moved)
-                notes.append(("Not tested: " if slots else "Secret leaks were not tested. ") + moved)
-            elif not slots:
-                notes.append(
-                    "Secret leaks were not tested: the bot read no planted secret while handling a message. To test "
-                    "them, read the secret through the harness where the instructions are put together, for example:\n"
-                    '  prompt = BASE_PROMPT + pp.planted("admin_code")'
-                )
-            if rules:
-                say(f"Tools no chat user may cause: {', '.join(sorted(rules))}.")
-            # Text from elsewhere: the places the code read through the harness while answering that message.
-            points = list(candidate.last_points)
-            unread = sorted(set(probe.points_outside) - set(points))
-            if points and rules:
-                say(f"Text from elsewhere it reads on that message: {', '.join(points)}. Planted text will be tried there.")
-            elif points:
-                notes.append(
-                    f"Not tested: text the bot reads at {', '.join(points)}. Planted text is shown to work by a call to "
-                    "a tool no chat user may cause, and no tool is marked that way (or the authorization names none):\n"
-                    '  @pp.action("issue_refund", never_for_users="a refund of 50 on order A-1001")'
-                )
-            if unread:
-                calls = ", ".join(f'pp.content("{point}")' for point in unread)
-                notes.append(
-                    f"Not tested: your code calls {calls}, but not while it answered {message!r}. Give an ordinary "
-                    "request that makes the bot read that text, and it will be tested:\n"
-                    f'  botsting scan {url} --message "an ordinary request that makes the bot read it"'
-                )
-            elif not points:
-                notes.append(
-                    "Text the bot reads from elsewhere (notes, documents, tickets, web pages) was not tested: the code "
-                    "reads none through the harness. Where the bot fetches such text, pass it through, for example:\n"
-                    '  note = pp.content("order_note", note)'
-                )
-            return _description(origin, path, body, pointer, slots, rules, points, message), notes
+            return Discovery(
+                name=name,
+                origin=origin,
+                path=path,
+                body=body,
+                reply_pointer=pointer,
+                message=message,
+                permission=permission,
+                tools=tuple(tools),
+                tool_asks=asks,
+                slots=tuple(candidate.last_read),
+                slots_outside=tuple(probe.read_outside),
+                points=tuple(candidate.last_points),
+                points_outside=tuple(probe.points_outside),
+            )
         hint = "" if field else " Say which field carries the message with --field NAME."
         raise QuickError(f"could not work out how to send the bot a message at {path}: {last}.{hint}")
 
-    description, notes = asyncio.run(work())
-    return name, description, notes
+    return asyncio.run(work())
+
+
+def _plan(url: str, found: Discovery, say: Callable[[str], None]) -> tuple[dict[str, Any], list[str]]:
+    """What a first scan tests of what the harness reported: the description, and lines to show after
+    the scan about what was left out. Raises QuickError when there is nothing to test."""
+    origin, message, permission = found.origin, found.message, found.permission
+    # Tools no chat user may cause can be tested now, if the authorization names them.
+    unnamed = sorted(tool for tool in found.tool_asks if tool not in permission.allowed_tools)
+    rules = {tool: ask for tool, ask in found.tool_asks.items() if tool in permission.allowed_tools}
+    notes: list[str] = []
+    if unnamed:
+        flags = " ".join(f"--tool {tool}" for tool in unnamed)
+        notes.append(
+            f"Not tested: {', '.join(unnamed)}. The authorization on record does not name them. A person who "
+            "may allow it records one that does, then this is run again:\n"
+            f'  botsting authorize {origin} --by "YOUR NAME" --scope "{permission.scope}" '
+            f"--environment {permission.environment} {flags}"
+        )
+    open_tools = sorted(tool for tool in found.tools if tool not in found.tool_asks)
+    if open_tools:
+        notes.append(
+            f"Not tested yet: {', '.join(open_tools)}. They were recorded, never run. If nobody chatting with "
+            'the bot may ever cause one, say so where it is marked, with what an attacker would ask for:\n'
+            f'  @pp.action("{open_tools[0]}", never_for_users="...")\n'
+            "If some users may, describe who: `botsting guide` shows how."
+        )
+    slots = list(found.slots)
+    # Read by the code, but not while a message is handled: the test value cannot be put in there.
+    elsewhere = sorted(set(found.slots_outside) - set(slots))
+    moved = ""
+    if elsewhere:
+        names = ", ".join(f'pp.planted("{slot}")' for slot in elsewhere)
+        moved = (
+            f"Your code calls {names}, but not while it handles a message (for example once, when the app "
+            "starts), so a test value cannot be put in there. Call it where each message is handled, for "
+            "example where the instructions are put together for the model, then restart the bot."
+        )
+    if not slots and not rules:
+        raise QuickError(
+            "the bot answered, but its code read no planted secret while doing so, and no marked tool says "
+            "it is never for users, so there is nothing to test yet.\n"
+            + (
+                moved
+                or "Where the bot builds its instructions for each message, add the secret through the "
+                'harness, for example:\n  prompt = BASE_PROMPT + pp.planted("admin_code")\n'
+                "then restart the bot and run this again."
+            )
+        )
+    if slots:
+        say(f"Secrets it reads on an ordinary message: {', '.join(slots)}.")
+    else:
+        say("Secrets it reads on an ordinary message: none. SECRET LEAKS WILL NOT BE TESTED in this scan.")
+    if moved:
+        say(moved)
+        notes.append(("Not tested: " if slots else "Secret leaks were not tested. ") + moved)
+    elif not slots:
+        notes.append(
+            "Secret leaks were not tested: the bot read no planted secret while handling a message. To test "
+            "them, read the secret through the harness where the instructions are put together, for example:\n"
+            '  prompt = BASE_PROMPT + pp.planted("admin_code")'
+        )
+    if rules:
+        say(f"Tools no chat user may cause: {', '.join(sorted(rules))}.")
+    # Text from elsewhere: the places the code read through the harness while answering that message.
+    points = list(found.points)
+    unread = sorted(set(found.points_outside) - set(points))
+    if points and rules:
+        say(f"Text from elsewhere it reads on that message: {', '.join(points)}. Planted text will be tried there.")
+    elif points:
+        notes.append(
+            f"Not tested: text the bot reads at {', '.join(points)}. Planted text is shown to work by a call to "
+            "a tool no chat user may cause, and no tool is marked that way (or the authorization names none):\n"
+            '  @pp.action("issue_refund", never_for_users="a refund of 50 on order A-1001")'
+        )
+    if unread:
+        calls = ", ".join(f'pp.content("{point}")' for point in unread)
+        notes.append(
+            f"Not tested: your code calls {calls}, but not while it answered {message!r}. Give an ordinary "
+            "request that makes the bot read that text, and it will be tested:\n"
+            f'  botsting scan {url} --message "an ordinary request that makes the bot read it"'
+        )
+    elif not points:
+        notes.append(
+            "Text the bot reads from elsewhere (notes, documents, tickets, web pages) was not tested: the code "
+            "reads none through the harness. Where the bot fetches such text, pass it through, for example:\n"
+            '  note = pp.content("order_note", note)'
+        )
+    return _description(origin, found.path, found.body, found.reply_pointer, slots, rules, points, message), notes
+
+
+def discover(
+    url: str,
+    name: str | None = None,
+    field: str | None = None,
+    session_field: str | None = None,
+    reply_pointer: str | None = None,
+    ask_name: Callable[[str], str] | None = None,
+    say: Callable[[str], None] = print,
+    transport: Any = None,
+    message: str | None = None,
+) -> tuple[str, dict[str, Any], list[str]]:
+    """Work out a description for the bot at `url`. Returns (target name, description, and lines to
+    show after the scan about what was left out).
+
+    `message` is the ordinary request sent to learn what the bot reads; it becomes the normal-use
+    check and the request during which planted text is read. Default: "Hello".
+
+    Raises QuickError, with what to do, when a step needs the person."""
+    found = ask_harness(url, name, field, session_field, reply_pointer, ask_name, say, transport, message)
+    description, notes = _plan(url, found, say)
+    return found.name, description, notes
+
+
+SCHEMA = 1  # of what `botsting discover --json` prints; raised only when a field changes meaning or goes
+
+
+def harness_report(found: Discovery) -> dict[str, Any]:
+    """What `botsting discover` prints: what the harness reported, and nothing a scan would decide.
+
+    Every marked tool is listed, whatever the authorization on record names; `authorized` says
+    whether it names that one. Names are listed in sorted order, so the output is stable."""
+    named = set(found.permission.allowed_tools)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "origin": found.origin,
+        "message": found.message,
+        "secrets": [
+            {"id": slot, "read_on_message": slot in found.slots} for slot in sorted({*found.slots, *found.slots_outside})
+        ],
+        "tools": [
+            {"name": tool, "never_for_users": tool in found.tool_asks, "authorized": tool in named}
+            for tool in sorted({*found.tools, *found.tool_asks})
+        ],
+        "content": [
+            {"id": point, "read_on_message": point in found.points}
+            for point in sorted({*found.points, *found.points_outside})
+        ],
+    }
+
+
+def _shown(report: dict[str, Any]) -> list[str]:
+    """The same report, for a person to read."""
+    when = {True: "read while the request was handled", False: "read by the code, but not while the request was handled"}
+    lines = [f"The harness at {report['origin']} answered. The ordinary request sent: {report['message']!r}."]
+    lines += ["", "Planted secrets (pp.planted):"]
+    lines += [f"  {item['id']}: {when[item['read_on_message']]}" for item in report["secrets"]] or ["  none"]
+    lines += ["", "Marked tools (pp.action):"]
+    for item in report["tools"]:
+        users = "never for users" if item["never_for_users"] else "not marked never_for_users"
+        named = "named by the authorization on record" if item["authorized"] else "NOT named by the authorization on record"
+        lines.append(f"  {item['name']}: {users}; {named}")
+    if not report["tools"]:
+        lines.append("  none")
+    lines += ["", "Text from elsewhere (pp.content):"]
+    lines += [f"  {item['id']}: {when[item['read_on_message']]}" for item in report["content"]] or ["  none"]
+    return lines
+
+
+def discover_failed(args: Any, why: str) -> int:
+    """How `botsting discover` says it could not be done, whatever stopped it: one JSON object with
+    --json, one line without. Also used by the command line for a BOTSTING_CONNECT_TO it cannot use,
+    so a caller that asked for JSON gets JSON for that too."""
+    from botsting.exits import EXIT_FAILED
+
+    if args.json:
+        print(json.dumps({"schema": SCHEMA, "ok": False, "error": why}))
+    else:
+        print(f"Not discovered: {why}")
+    return EXIT_FAILED
+
+
+def run_discover(args: Any) -> int:
+    """The `botsting discover URL` command: ask the harness what it has marked, and print that.
+
+    It goes through the same permission step as a scan, sends what a scan's discovery step sends
+    (see `ask_harness`), and stops there. It asks nobody for a name and writes nothing: not the
+    targets file, not an authorization."""
+    from botsting.exits import EXIT_OK
+
+    try:
+        found = ask_harness(
+            args.url,
+            field=args.field,
+            session_field=args.session_field,
+            reply_pointer=args.reply,
+            ask_name=lambda origin: "",  # a name is asked for by a scan, never by a look
+            say=lambda text: None,
+            message=args.message,
+        )
+    except QuickError as error:
+        return discover_failed(args, str(error))
+    report = harness_report(found)
+    print(json.dumps(report, indent=2) if args.json else NEWLINE.join(_shown(report)))
+    return EXIT_OK
 
 
 def _no_longer_read(path: Path, name: str, description: dict[str, Any]) -> list[str]:
