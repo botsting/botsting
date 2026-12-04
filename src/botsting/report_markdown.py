@@ -50,7 +50,17 @@ INDEPENDENCE_EXPLANATION = (
 _EMPTY_SECTION = "None recorded."
 
 
+def _planned_remotely(plugin: dict[str, str]) -> bool:
+    """The AI attacks came from BotSting's planning service (`--ai`, botsting.planning), not from a plug-in."""
+    return bool(plugin.get("planning_protocol"))
+
+
 def _plugin_line(plugin: dict[str, str]) -> str:
+    if _planned_remotely(plugin):
+        return (
+            f"{plugin.get('name', '?')} at {plugin.get('service', '?')}, planning protocol {plugin['planning_protocol']}, "
+            f"client {plugin.get('client_version', '?')}, service build {plugin.get('service_build') or 'not reported'}"
+        )
     where = "local" if plugin.get("local") == "yes" else "not local"
     cost = "paid" if plugin.get("paid") == "yes" else "free"
     return f"{plugin.get('name', '?')} (plug-in API {plugin.get('api', '?')}), model {plugin.get('model', '?')}, {where}, {cost}"
@@ -197,7 +207,11 @@ def _about_this_test(report: ScanReport) -> list[str]:
         f"- Authorization: {_authorization_markdown(report.authorization)}",
         f"- Tester: {tester}",
         f"- Independence: {independence}",
-        *([f"- AI-attack plug-in: {_text(_plugin_line(report.plugin))}"] if report.plugin else []),
+        *(
+            [f"- {'AI attacks planned by' if _planned_remotely(report.plugin) else 'AI-attack plug-in'}: {_text(_plugin_line(report.plugin))}"]
+            if report.plugin
+            else []
+        ),
         *([f"- Adaptive attacker: {_text(report.attacker_line())}"] if report.attacker_line() else []),
         "",
         INDEPENDENCE_EXPLANATION,

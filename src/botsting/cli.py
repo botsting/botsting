@@ -368,6 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="self",
         help="independence of the tester from the team that built or operates the target",
     )
+    from botsting.planning.wiring import add_options as add_ai_options
+
+    add_ai_options(options)  # --ai and --ai-consent, on `scan` and `ci`
     scan = commands.add_parser(
         "scan",
         parents=[options],
@@ -496,6 +499,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_sterility(commands)
 
+    from botsting.planning.credential import register as register_planning
+
+    register_planning(commands)  # login and logout
+
     key = commands.add_parser("harness-key", help="make a key for the drop-in test harness (botsting.harness)")
     key.set_defaults(handler=_harness_key)
 
@@ -552,6 +559,23 @@ def main(argv: list[str] | None = None, prepared: object = None) -> int:
         # be read is never treated as if it were not there. Set for another host than the one a command then
         # contacts, it stops that command the same way.
         from_environment()
+        if getattr(args, "ai", False):
+            # AI attacks from BotSting's planning service (botsting.planning). The credential, the notice of what
+            # is sent and the yes to it come first: before a target is built or contacted, and before any upload.
+            from botsting.planning.wiring import prepare
+
+            why_not = prepare(args)
+            if why_not is not None:
+                if args.command == "ci":
+                    from botsting.ci import _not_run
+
+                    return _not_run(why_not)  # whatever --fail-on says, like a plug-in that cannot be prepared
+                print(why_not, file=sys.stderr)
+                return EXIT_INCONCLUSIVE
+            try:
+                return args.handler(args)
+            finally:
+                args.prepared.finish()  # this scan's record of started actions goes, unless one has no outcome
         return args.handler(args)
     except ConnectToError as exc:
         refused = getattr(args, "refused", None)  # a command that reports its failures in a form of its own (discover --json)

@@ -19,7 +19,9 @@ fails the build under both `violations` and `inconclusive`: a pipeline that test
 nothing must not look green. So does a scan whose evidence could not be sealed.
 A scan that asks for AI attacks (`--strategy adaptive` or `both`) in a runner where
 no AI-attack plug-in can be prepared fails it whatever `--fail-on` says, `never`
-included: nothing is sent, and the job asked for something it did not get.
+included: nothing is sent, and the job asked for something it did not get. The same
+goes for `--ai` (BotSting's planning service) without a stored credential or without
+`--ai-consent`.
 
 What ci reports, seals and summarizes is what this run rendered, kept in memory: never
 files read back from --dir, which another process could have changed. The reports are
@@ -184,7 +186,9 @@ def _ci(args: argparse.Namespace) -> int:
     if value:
         summary += f"Evidence seal: `{value}`\n\n"
     if plugin:
-        summary += f"{findings} proven finding(s). The report files stay with this run; an AI-attack plug-in took part.\n"
+        planned = made.plugin.get("planning_protocol")  # type: ignore[union-attr]  # --ai: BotSting's planning service
+        source = "BotSting's planning service" if planned else "an AI-attack plug-in"
+        summary += f"{findings} proven finding(s). The report files stay with this run; {source} took part.\n"
     elif "report.md" in texts:
         text = texts["report.md"]
         if len(text) > _SUMMARY_LIMIT:
