@@ -186,9 +186,10 @@ def render_plugin(report: ScanReport, colour: bool = False) -> str:
     if report.inconclusive_reasons:
         lines.append(f"  {len(report.inconclusive_reasons)} thing(s) could not be established; the report lists them.")
     lines.append("")
+    source = "BotSting's planning service" if report.plugin.get("planning_protocol") else "an AI-attack plug-in"
     lines.append(
         paint.dim(
-            f"  {report.attacks_run} attacks tried, with an AI-attack plug-in. Spent: {report.messages_sent} messages, "
+            f"  {report.attacks_run} attacks tried, with {source}. Spent: {report.messages_sent} messages, "
             f"{report.tool_calls_recorded} recorded tool calls. The details are in the report files only."
         )
     )

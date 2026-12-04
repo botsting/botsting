@@ -5,6 +5,9 @@ public report never compares itself with it. It is recognized by what the file h
 
 - a scan with an AI-attack plug-in: the `plugin` section (JSON), `botstingPlugin` (SARIF), or PLUGIN_MARKER, the first
   line of the readable and browser reports and the statement;
+- a scan with `--ai` (AI attacks planned by BotSting's planning service, botsting.planning): the same `plugin` section
+  and markers, since its record of where the attacks came from is written there, and the adaptive-strategy
+  limitation and attack ids below;
 - a scan with the AI attacker that earlier versions had built in: the `attacker` section (from 0.0.4's predecessors on
   main), the attack ids it gave its attacks (`adaptive-<tactic>:<place>:e<n>`), or the limitation every scan with an
   adaptive strategy records ("Discovery included the adaptive strategy ..."). The same traces mark any other adaptive

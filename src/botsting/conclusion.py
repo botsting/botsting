@@ -5,7 +5,7 @@
     botsting conclusion --without-conversations
     botsting conclusion --remove 202611-...     # have a report you sent removed
 
-A scan itself sends nothing anywhere. A report leaves your machine only when you ask for
+A scan itself sends its report nowhere. A report leaves your machine only when you ask for
 that, in one of two ways. You run this command: it shows what is being sent and where,
 and sends it; running it is the request, so it does not ask again. Or, at the end of a
 scan run at a terminal, you are shown the same and asked ("Send it? [Y/n]", where Enter

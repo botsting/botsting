@@ -22,6 +22,8 @@ the other codes mean is each command's own; the table below is the whole list:
     harness-key      0
     practice-server  0 (2 if it could not start)
     mcp serve        0
+    login            0 the credential was stored; 2 it was not
+    logout           0 (2 if the file could not be removed)
 
 A script can therefore tell "found nothing" from "could not tell", and a broken
 target can never be mistaken for a fixed one.
