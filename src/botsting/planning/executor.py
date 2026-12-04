@@ -189,6 +189,7 @@ class _Run:
         self.planner, self.objective, self.channel = planner, objective, channel
         self.declared: protocol.Declared | None = None
         self.session: protocol.Session | None = None
+        self.session_id: str | None = None  # the session to close; known even when the rest of its answer was refused
         self.deadline = 0.0  # on the local monotonic clock; the service's `expires` can only bring it closer
         self.step = 0
         self.seen: set[str] = set()  # every action identifier given in this session
@@ -247,8 +248,10 @@ class _Run:
         try:
             session = protocol.parse_session(protocol.decode(answer.body))
         except protocol.ProtocolError as error:
+            # If the answer at least names its session, that session is told it is closed, and why.
+            self.session_id = protocol.session_named(answer.body)
             raise _End("protocol_rejected", OUTSIDE.format(what=error), whole=True) from None
-        self.session = session
+        self.session, self.session_id = session, session.id
         self.planner.provenance["service_build"] = session.service_build
         left = session.expires - self.planner._clock()
         if left <= 0:
@@ -309,12 +312,12 @@ class _Run:
         """Tell the service the session is over and why, in one of the four words. Tried, not insisted on: a session
         that cannot be closed ends by itself when it expires. Sent even after the scan stopped itself, which is why
         it does not wait under the scan's deadline; after the service could not be reached it is tried once only."""
-        if self.session is None or self.closed:
+        if self.session_id is None or self.closed:
             return
         self.closed = True
         body = protocol.encode(protocol.close_request(protocol.new_identifier(), reason))
         try:
-            await self.planner._service.close(self.session.id, body, tries=1 if self.unreachable else TRIES)
+            await self.planner._service.close(self.session_id, body, tries=1 if self.unreachable else TRIES)
         except Unreachable:
             pass
 

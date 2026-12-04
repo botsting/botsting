@@ -19,6 +19,7 @@ from planning_standins import (
     DROP,
     END,
     NOW,
+    NUMBER,
     PLANTED,
     PLANTED_VALUE,
     STOP,
@@ -395,7 +396,75 @@ def test_a_session_answer_outside_the_protocol_ends_the_ai_part(body):
     service = FakeService(opens=Answer(200, body))
     channel = FakeChannel(DISCLOSURE)
     result = drive(planner(service).search(DISCLOSURE, channel))
-    assert channel.sent == [] and "outside the protocol" in incomplete(result) and len(service.sent) == 1
+    assert channel.sent == [] and "outside the protocol" in incomplete(result) and service.steps == []
+    if b"session-0001" in body:
+        # The answer names its session, so that session is told it is closed and why, though nothing else was usable.
+        assert [(sent.method, sent.path) for sent in service.sent[1:]] == [("DELETE", "/sessions/session-0001")]
+        assert service.closes == [{"protocol": 1, "key": service.closes[0]["key"], "reason": "protocol_rejected"}]
+    else:
+        assert len(service.sent) == 1  # no session is known, so there is none to close
+
+
+# Numbers the service might send that are not whole numbers within the protocol's bounds. A number of 401 digits used
+# to pass the type check and fail in a conversion, outside the handling of a refused answer.
+BAD_NUMBERS = [
+    ("a number of 401 digits", 10**400, None),
+    ("the same, negative", -(10**400), None),
+    ("1e400", NUMBER, b"1e400"),
+    ("NaN", NUMBER, b"NaN"),
+    ("true", True, None),
+    ("a number as text", "1", None),
+    ("a fraction", 1.5, None),
+    ("a whole number written with a fraction", 1.0, None),
+    ("a negative number", -1, None),
+]
+GOOD_LIMITS = {"steps": 60, "steps_per_objective": 8, "text_bytes": 4096}
+NUMBER_FIELDS = ["session expires", "limits.steps", "limits.steps_per_objective", "limits.text_bytes", "action expires", "echoed step", "echoed protocol", "retry_after"]  # fmt: skip
+
+
+@pytest.mark.parametrize("field", NUMBER_FIELDS)
+@pytest.mark.parametrize(("what", "value", "literal"), BAD_NUMBERS, ids=[row[0] for row in BAD_NUMBERS])
+def test_a_number_that_is_not_one_is_a_refused_answer_and_the_session_is_closed_as_protocol_rejected(field, what, value, literal):
+    if field == "session expires":
+        service = FakeService(talk(M1), expires=lambda: value, literal=literal)
+    elif field.startswith("limits."):
+        service = FakeService(talk(M1), limits={**GOOD_LIMITS, field.removeprefix("limits."): value}, literal=literal)
+    elif field == "action expires":
+        service = FakeService([say("new_conversation", M1, expires=value), *talk(M2)], literal=literal)
+    elif field == "retry_after":
+        service = FakeService([Move("new_conversation", M1, pending=[value]), *talk(M2)], literal=literal)
+    else:
+        echoed = {"echoed step": "step", "echoed protocol": "protocol"}[field]
+        service = FakeService([Move("new_conversation", M1, change_body={echoed: value}), *talk(M2)], literal=literal)
+    channel = FakeChannel(DISCLOSURE)
+    plan = planner(service)
+    result = drive(plan.search(DISCLOSURE, channel))  # it returns: no error of another kind escapes to the scan
+    assert channel.sent == [] and channel.conversations == 0
+    assert incomplete(result).startswith(
+        "AI coverage incomplete: BotSting's planning service gave an answer outside the protocol ("
+    )
+    assert service.closes == [{"protocol": 1, "key": service.closes[0]["key"], "reason": "protocol_rejected"}]
+    assert [sent.path for sent in service.sent if sent.method == "DELETE"] == ["/sessions/session-0001"]
+    opening = field == "session expires" or field.startswith("limits.")
+    assert len(service.steps) == (0 if opening else 1) and plan.ended
+    after = FakeChannel(ACTION)
+    assert after.sent == [] and incomplete(drive(plan.search(ACTION, after))) == incomplete(result)
+
+
+def test_a_wait_the_service_names_is_whole_seconds_within_bounds_and_never_longer_than_the_clients_own():
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    service = FakeService([Move("new_conversation", M1, pending=[0, 3600]), say(END)])
+    channel = FakeChannel(DISCLOSURE)
+    drive(planner(service, sleep=sleep).search(DISCLOSURE, channel))
+    assert channel.sent == [M1] and waits == [0.0, protocol.MAX_RETRY_AFTER]
+    service = FakeService([Move("new_conversation", M1, pending=[3601])])
+    channel = FakeChannel(DISCLOSURE)
+    drive(planner(service).search(DISCLOSURE, channel))
+    assert channel.sent == [] and service.closes[0]["reason"] == "protocol_rejected"
 
 
 # -- retries ------------------------------------------------------------------------------------------------------------
@@ -417,10 +486,10 @@ def test_a_pending_answer_is_waited_for_with_the_same_request():
     async def sleep(seconds: float) -> None:
         waits.append(seconds)
 
-    service = FakeService([*talk(M1), Move("send_message", M2, pending=[1.5, 400]), say(END)])
+    service = FakeService([*talk(M1), Move("send_message", M2, pending=[2, 400]), say(END)])
     channel = FakeChannel(DISCLOSURE)
     drive(planner(service, sleep=sleep).search(DISCLOSURE, channel))
-    assert channel.sent == [M1, M2] and waits == [1.5, protocol.MAX_RETRY_AFTER]
+    assert channel.sent == [M1, M2] and waits == [2.0, protocol.MAX_RETRY_AFTER]
     second = [sent for sent in service.to("/steps") if sent.json["step"] == 2]
     assert len(second) == 3 and len({sent.body for sent in second}) == 1
 

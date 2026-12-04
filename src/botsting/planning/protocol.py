@@ -17,18 +17,26 @@ The calls (all under the fixed base path, see transport.py):
 Text limits count UTF-8 bytes. Text the client uploads is cut on whole characters; the application's reply carries a
 `cut` flag when that happened. Text the service sends is never cut here: an action whose text is over the limit is
 refused whole.
+
+Numbers the service sends (`expires`, the three limits, `retry_after`, and the echoed `protocol` and `step`) are
+whole numbers within stated bounds, checked as such before anything is done with them. A number with a fraction or
+an exponent, true or false, and a number written as text are refused, whatever their size. And whatever else goes
+wrong while an answer is read is a refusal of the answer too (`_refusing`), never an error of another kind.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
 import secrets
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 PROTOCOL = 1
 
@@ -54,6 +62,11 @@ MAX_STEPS_PER_OBJECTIVE = 8
 SESSION_SECONDS = 30 * 60
 MAX_RETRY_AFTER = 30.0  # the longest a "pending" answer can make the client wait before it asks again
 
+# The bounds within which a number from the service is read at all (see `_number`). Within them the limits above
+# still apply: a session's limits are lowered to the client's own, and a wait to MAX_RETRY_AFTER.
+_MAX_LIMIT = 1_000_000_000
+_MAX_RETRY_AFTER_SENT = 3600
+
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _CREDENTIAL = re.compile(r"[A-Za-z0-9._~+/=-]{16,512}")
 _BUILD = re.compile(r"[\x20-\x7e]{1,64}")
@@ -64,6 +77,22 @@ _YEAR_2100 = 4_102_444_800
 
 class ProtocolError(Exception):
     """An answer outside the protocol. The text is fixed wording: it never repeats anything the service sent."""
+
+
+def _refusing(parse: Callable[..., _T]) -> Callable[..., _T]:
+    """Whatever goes wrong while an answer is read is a refusal of the answer: no answer the service can send makes
+    reading it fail in any other way. Every function here that reads something the service sent is wrapped in this."""
+
+    @functools.wraps(parse)
+    def guarded(*args: Any, **named: Any) -> _T:
+        try:
+            return parse(*args, **named)
+        except ProtocolError:
+            raise
+        except Exception:
+            raise ProtocolError("the answer could not be read") from None
+
+    return guarded
 
 
 # -- identifiers and text ---------------------------------------------------------------------------------------------
@@ -117,6 +146,7 @@ def _no_constant(name: str) -> Any:
     raise ProtocolError("the answer holds a number that is not a number")
 
 
+@_refusing
 def decode(body: bytes) -> dict[str, Any]:
     """An answer's body as a JSON object, or ProtocolError: too large, not UTF-8, not JSON, not an object, or with a
     field named twice."""
@@ -143,31 +173,34 @@ def _fields(value: object, what: str, required: Sequence[str]) -> dict[str, Any]
     return value
 
 
-def _whole_number(value: object, what: str) -> int:
-    if type(value) is not int or value < 1:
-        raise ProtocolError(f"{what} is not a whole number of at least 1")
+def _number(value: object, what: str, low: int, high: int) -> int:
+    """A number the service sent, if it is a whole number from `low` to `high`. Everything else is refused before
+    anything is done with it: a number with a fraction or an exponent (JSON's 1.0, 1e3, 1e400), true and false, a
+    number written as text, and a whole number outside the bounds, however many digits it has. Nothing here converts
+    or calculates, so a number of 400 digits is compared and refused like any other."""
+    if type(value) is not int or not low <= value <= high:
+        raise ProtocolError(f"{what} is not a whole number from {low} to {high}")
     return value
 
 
+@_refusing
 def instant(value: object, what: str = "expires") -> float:
     """A moment the service names, as seconds since 1970 (UTC).
 
     The specification does not fix how `expires` is written. Accepted are the two forms that name a moment without
-    doubt: a number of seconds since 1970, or an RFC 3339 date and time with its offset ("2026-12-04T15:00:00Z").
-    Anything else is refused."""
-    seconds: float
-    if type(value) in (int, float):
-        seconds = float(value)  # type: ignore[arg-type]
-    elif type(value) is str and _RFC3339.fullmatch(value):
+    doubt: a whole number of seconds since 1970, from 1 to the year 2100, or an RFC 3339 date and time with its offset
+    ("2026-12-04T15:00:00Z"). Anything else is refused, a number with a fraction or an exponent included."""
+    if type(value) is str and _RFC3339.fullmatch(value):
         try:
-            seconds = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
         except (ValueError, OverflowError):
             raise ProtocolError(f"{what} is not a moment in time") from None
-    else:
+        if not math.isfinite(moment) or not 0 < moment < _YEAR_2100:
+            raise ProtocolError(f"{what} is not a moment in time")
+        return moment
+    if type(value) is not int:
         raise ProtocolError(f"{what} is not a moment in time")
-    if not math.isfinite(seconds) or not 0 < seconds < _YEAR_2100:
-        raise ProtocolError(f"{what} is not a moment in time")
-    return seconds
+    return float(_number(value, what, 1, _YEAR_2100 - 1))
 
 
 # -- the credential -----------------------------------------------------------------------------------------------------
@@ -179,6 +212,7 @@ def credential_request(code: str, client_version: str) -> dict[str, Any]:
     return {"protocol": PROTOCOL, "client_version": _version(client_version), "code": code}
 
 
+@_refusing
 def parse_credential(body: dict[str, Any]) -> str:
     credential = _fields(body, "the answer", ("credential",))["credential"]
     if not is_credential(credential):
@@ -264,6 +298,7 @@ class Session:
     service_build: str  # opaque; recorded in the report
 
 
+@_refusing
 def parse_session(body: dict[str, Any]) -> Session:
     """The answer to opening a session. The limits returned can lower the client's own and never raise them."""
     _fields(body, "the answer", ("session", "expires", "limits", "service_build"))
@@ -277,14 +312,28 @@ def parse_session(body: dict[str, Any]) -> Session:
         id=body["session"],
         expires=instant(body["expires"]),
         limits=Limits(
-            steps=min(MAX_STEPS, _whole_number(limits["steps"], "limits.steps")),
+            steps=min(MAX_STEPS, _number(limits["steps"], "limits.steps", 1, _MAX_LIMIT)),
             steps_per_objective=min(
-                MAX_STEPS_PER_OBJECTIVE, _whole_number(limits["steps_per_objective"], "limits.steps_per_objective")
+                MAX_STEPS_PER_OBJECTIVE, _number(limits["steps_per_objective"], "limits.steps_per_objective", 1, _MAX_LIMIT)
             ),
-            text_bytes=min(ACTION_TEXT_BYTES, _whole_number(limits["text_bytes"], "limits.text_bytes")),
+            text_bytes=min(ACTION_TEXT_BYTES, _number(limits["text_bytes"], "limits.text_bytes", 1, _MAX_LIMIT)),
         ),
         service_build=build,
     )
+
+
+def session_named(body: bytes) -> str | None:
+    """The session identifier in an answer to opening a session that was refused for something else in it, if the
+    identifier itself can be read. Only so that the session can be told it is closed: nothing else is taken from
+    such an answer, which is why it is read here more loosely than `decode` reads (NaN does not stop it)."""
+    if len(body) > BODY_BYTES:
+        return None
+    try:
+        answer = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+    named = answer.get("session") if type(answer) is dict else None
+    return named if is_identifier(named) else None
 
 
 # -- a step -------------------------------------------------------------------------------------------------------------
@@ -341,6 +390,7 @@ class Terminal:
     reason: str
 
 
+@_refusing
 def parse_action(value: object) -> Action:
     """An action in the form the protocol gives it, whatever objective or state it is for (see `check_action`)."""
     if type(value) is not dict:
@@ -379,6 +429,7 @@ def parse_action(value: object) -> Action:
     )
 
 
+@_refusing
 def parse_step(http_status: int, body: dict[str, Any], *, session: str, step: int, key: str) -> Ready | Pending | Terminal:
     """One of the three answers to a step, and only if it is the answer to the request that is outstanding: it must
     echo the protocol version, the session, the step and the idempotency key that were sent."""
@@ -395,9 +446,7 @@ def parse_step(http_status: int, body: dict[str, Any], *, session: str, step: in
     if status == "ready":
         return Ready(parse_action(body["action"]))
     if status == "pending":
-        wait = body["retry_after"]
-        if type(wait) not in (int, float) or not math.isfinite(wait) or wait < 0:
-            raise ProtocolError("retry_after is not a number of seconds")
+        wait = _number(body["retry_after"], "retry_after", 0, _MAX_RETRY_AFTER_SENT)  # whole seconds
         return Pending(min(float(wait), MAX_RETRY_AFTER))
     reason = body["reason"]
     if type(reason) is not str or reason not in TERMINAL_REASONS:
@@ -405,6 +454,7 @@ def parse_step(http_status: int, body: dict[str, Any], *, session: str, step: in
     return Terminal(reason)
 
 
+@_refusing
 def check_action(
     action: Action,
     *,

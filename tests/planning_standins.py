@@ -20,8 +20,9 @@ from botsting.planning.transport import Answer, Service
 
 CREDENTIAL = "stand-in-credential-0123456789"
 BUILD = "stand-in-build-1"
-NOW = 1_800_000_000.0  # the clock the tests give the client
-LATER = NOW + 600  # when the stand-in service says things expire
+NOW = 1_800_000_000  # the clock the tests give the client
+LATER = NOW + 600  # when the stand-in service says things expire: whole seconds, as the protocol has them
+NUMBER = "@number@"  # where a test wants a number written in a way json.dumps cannot write it (see FakeService)
 TOOL = "stand_in_tool"
 TOOL_ARGUMENT = "stand-in-tool-argument"
 TARGET_ADDRESS = "https://application.stand-in.invalid/chat"
@@ -100,13 +101,15 @@ class FakeService:
         limits: dict[str, Any] | None = None,
         opens: Answer | None = None,
         plan: Callable[[str], list[Move]] | None = None,  # the script of each session, by the kind of its objective
-        expires: Callable[[], float] = lambda: LATER,
+        expires: Callable[[], Any] = lambda: LATER,
+        literal: bytes | None = None,  # written, as it is, wherever an answer holds the value NUMBER: b"1e400", b"NaN"
     ) -> None:
         self.script = list(script or [])
         self.limits = limits or {"steps": 60, "steps_per_objective": 8, "text_bytes": 4096}
         self.opens = opens
         self.plan = plan
         self.expires = expires
+        self.literal = literal
         self.sent: list[Sent] = []
         self.sessions = 0
         self.actions = 0
@@ -133,7 +136,11 @@ class FakeService:
         if self.plan is not None:
             self.script = list(self.plan(self.kinds[session]))
         body = {"session": session, "expires": self.expires(), "limits": self.limits, "service_build": BUILD}
-        return Answer(200, json.dumps(body).encode())
+        return Answer(200, self._written(body))
+
+    def _written(self, body: dict[str, Any]) -> bytes:
+        data = json.dumps(body).encode()
+        return data if self.literal is None else data.replace(json.dumps(NUMBER).encode(), self.literal)
 
     def _step(self, request: Sent, session: str) -> Answer:
         asked = request.json
@@ -142,7 +149,7 @@ class FakeService:
             raise move.fails.pop(0)
         echo = {"protocol": 1, "session": session, "step": asked["step"], "key": asked["key"]}
         if move.pending:
-            return Answer(202, json.dumps({"status": "pending", "retry_after": move.pending.pop(0), **echo}).encode())
+            return Answer(202, self._written({"status": "pending", "retry_after": move.pending.pop(0), **echo}))
         if self.script:
             self.script.pop(0)
         if move.raw is not None:
@@ -162,7 +169,7 @@ class FakeService:
             _apply(action, move.change)
             body = {"status": "ready", "action": action, **echo}
         _apply(body, move.change_body)
-        return Answer(200, json.dumps(body).encode())
+        return Answer(200, self._written(body))
 
     # what the tests read back
 

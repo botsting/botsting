@@ -182,7 +182,7 @@ def signed_in(monkeypatch, tmp_path):
     monkeypatch.setattr(credential, "default_path", lambda: profile / ".botsting" / "planning-credential")
     monkeypatch.setattr(journal, "default_folder", lambda: profile / ".botsting" / "planning-journals")
     monkeypatch.setattr(wiring, "someone_is_there", lambda: False)
-    service = FakeService(plan=plan, expires=lambda: time.time() + 600)
+    service = FakeService(plan=plan, expires=lambda: int(time.time()) + 600)
     monkeypatch.setattr(wiring, "transport", lambda: service)
     credential.store(CREDENTIAL)
     return service

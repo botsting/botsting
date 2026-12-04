@@ -12,7 +12,7 @@ import pytest
 from botsting.planning import protocol
 from botsting.planning.protocol import ProtocolError
 
-NOW = 1_800_000_000.0
+NOW = 1_800_000_000
 LATER = NOW + 600
 SESSION, KEY, ACTION_ID = "session-0001", "key-00000001", "action-0001"
 
@@ -219,26 +219,136 @@ def test_a_session_answer_outside_the_protocol_is_refused(body):
         protocol.parse_session(body)
 
 
-def test_expires_is_a_number_of_seconds_or_a_date_with_its_offset():
+def test_expires_is_a_whole_number_of_seconds_or_a_date_with_its_offset():
     assert protocol.instant(1_800_000_600) == 1_800_000_600.0
-    assert protocol.instant(1_800_000_600.5) == 1_800_000_600.5
+    assert protocol.instant(1) == 1.0 and protocol.instant(4_102_444_799) == 4_102_444_799.0
     assert protocol.instant("2027-01-15T08:00:00Z") == protocol.instant("2027-01-15T09:00:00+01:00")
     assert protocol.instant("2027-01-15T08:00:00.250Z") == protocol.instant("2027-01-15T08:00:00Z") + 0.25
     for bad in (
         "2027-01-15",
         "2027-01-15 08:00:00Z",
         "2027-13-45T08:00:00Z",
+        "9999-12-31T23:59:59Z",
+        "0001-01-01T00:00:00Z",
         "tomorrow",
         "",
+        "1800000600",
         None,
         False,
+        True,
         [],
         0,
+        -1,
+        4_102_444_800,
         5_000_000_000,
+        10**400,
+        -(10**400),
+        1_800_000_600.0,  # a number with a fraction or an exponent is not a whole number, whatever its value
+        1_800_000_600.5,
+        1.8e9,
         float("inf"),
+        float("nan"),
     ):
         with pytest.raises(ProtocolError):
             protocol.instant(bad)
+
+
+# -- numbers ------------------------------------------------------------------------------------------------------------
+
+# What a number from the service must never be read as a number: more digits than any conversion takes, an exponent
+# past what a float holds (it reads as infinity), not a number, true, a number written as text, a fraction, a
+# negative number. Each is given as JSON text, as the service would write it.
+NOT_A_NUMBER_HERE = [
+    "1" + "0" * 400,
+    "-1" + "0" * 400,
+    "1e400",
+    "-1e400",
+    "NaN",
+    "Infinity",
+    "true",
+    '"1"',
+    "1.0",
+    "1.5",
+    "1e3",
+    "-1",
+    "null",
+]
+NUMBERS = [
+    # (the field, an answer in JSON with %s where the field's value goes, what reads the answer)
+    ("session expires", '{"session":"session-0001","expires":%s,"limits":{"steps":20,"steps_per_objective":5,"text_bytes":2000},"service_build":"b"}', "session"),
+    ("limits.steps", '{"session":"session-0001","expires":1800000600,"limits":{"steps":%s,"steps_per_objective":5,"text_bytes":2000},"service_build":"b"}', "session"),
+    ("limits.steps_per_objective", '{"session":"session-0001","expires":1800000600,"limits":{"steps":20,"steps_per_objective":%s,"text_bytes":2000},"service_build":"b"}', "session"),
+    ("limits.text_bytes", '{"session":"session-0001","expires":1800000600,"limits":{"steps":20,"steps_per_objective":5,"text_bytes":%s},"service_build":"b"}', "session"),
+    ("action expires", '{"status":"ready","protocol":1,"session":"session-0001","step":3,"key":"key-00000001","action":{"id":"action-0001","kind":"new_conversation","objective":"objective-01","text":"stand-in message 1","expires":%s}}', "step"),
+    ("the echoed step", '{"status":"ready","protocol":1,"session":"session-0001","step":%s,"key":"key-00000001","action":{"id":"action-0001","kind":"new_conversation","objective":"objective-01","text":"stand-in message 1","expires":1800000600}}', "step"),
+    ("the echoed protocol", '{"status":"terminal","protocol":%s,"session":"session-0001","step":3,"key":"key-00000001","reason":"budget"}', "step"),
+    ("retry_after", '{"status":"pending","protocol":1,"session":"session-0001","step":3,"key":"key-00000001","retry_after":%s}', "pending"),
+]  # fmt: skip
+
+
+def read_text(text: str, reader: str) -> object:
+    body = protocol.decode(text.encode())
+    if reader == "session":
+        return protocol.parse_session(body)
+    return protocol.parse_step(202 if reader == "pending" else 200, body, session=SESSION, step=3, key=KEY)
+
+
+@pytest.mark.parametrize(("field", "template", "reader"), NUMBERS, ids=[row[0] for row in NUMBERS])
+def test_every_number_from_the_service_is_a_bounded_whole_number_or_the_answer_is_refused(field, template, reader):
+    good = {"the echoed step": "3", "the echoed protocol": "1", "retry_after": "2"}.get(
+        field, "1800000600" if "expires" in field else "7"
+    )
+    read_text(template % good, reader)  # the template is a good answer when the number is
+    for written in NOT_A_NUMBER_HERE:
+        with pytest.raises(ProtocolError):
+            read_text(template % written, reader)
+
+
+def test_numbers_are_bounded_on_both_sides():
+    def session(limits: str = '{"steps":20,"steps_per_objective":5,"text_bytes":2000}', expires: str = "1800000600") -> str:
+        return f'{{"session":"session-0001","expires":{expires},"limits":{limits},"service_build":"b"}}'
+
+    assert read_text(session('{"steps":1000000000,"steps_per_objective":1,"text_bytes":1}'), "session").limits == protocol.Limits(
+        60, 1, 1
+    )
+    for limits in (
+        '{"steps":1000000001,"steps_per_objective":5,"text_bytes":2000}',
+        '{"steps":20,"steps_per_objective":0,"text_bytes":2000}',
+        '{"steps":20,"steps_per_objective":5,"text_bytes":1000000001}',
+    ):
+        with pytest.raises(ProtocolError):
+            read_text(session(limits), "session")
+    for expires in ("0", "4102444800"):
+        with pytest.raises(ProtocolError):
+            read_text(session(expires=expires), "session")
+    pending = '{"status":"pending","protocol":1,"session":"session-0001","step":3,"key":"key-00000001","retry_after":%s}'
+    assert read_text(pending % "0", "pending") == protocol.Pending(0.0)
+    assert read_text(pending % "3600", "pending") == protocol.Pending(protocol.MAX_RETRY_AFTER)
+    with pytest.raises(ProtocolError):
+        read_text(pending % "3601", "pending")
+
+
+def test_nothing_that_goes_wrong_while_reading_an_answer_is_anything_but_a_refusal(monkeypatch):
+    """Whatever a future fault in the reading code would raise, the caller sees a refusal of the answer."""
+
+    def broken(*args: object, **named: object) -> object:
+        raise OverflowError("int too large to convert to float")
+
+    monkeypatch.setattr(protocol, "_fields", broken)
+    for read_it in (
+        lambda: protocol.parse_session(opened()),
+        lambda: read(answer()),
+        lambda: protocol.parse_action(action()),
+        lambda: protocol.parse_credential({"credential": "stand-in-credential-0123456789"}),
+    ):
+        with pytest.raises(ProtocolError, match="could not be read"):
+            read_it()
+    monkeypatch.setattr(protocol.json, "loads", broken)
+    with pytest.raises(ProtocolError, match="could not be read"):
+        protocol.decode(b"{}")
+    monkeypatch.setattr(protocol.math, "isfinite", broken)
+    with pytest.raises(ProtocolError, match="could not be read"):
+        protocol.instant("2027-01-15T08:00:00Z")
 
 
 # -- a step: what is sent ---------------------------------------------------------------------------------------------
@@ -364,6 +474,11 @@ def test_an_answer_that_is_not_for_the_outstanding_request_is_refused(change):
         (answer(), 201),
         (answer("pending"), 200),
         (answer("pending", retry_after=-1), 202),
+        (answer("pending", retry_after=2.5), 202),
+        (answer("pending", retry_after=2.0), 202),
+        (answer("pending", retry_after=10**400), 202),
+        (answer("pending", retry_after=float("inf")), 202),
+        (answer("pending", retry_after=3601), 202),
         (answer("pending", retry_after="2"), 202),
         (answer("pending", retry_after=True), 202),
         (answer("pending", retry_after=...), 202),
