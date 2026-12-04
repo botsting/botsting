@@ -5,6 +5,11 @@
     botsting authorize --verify https://staging.example.com
     botsting authorize --list
 
+Recording the same permission again (most often with more `--tool` names) makes a new token,
+which the site would then have to serve. `--token-file PATH` records it with the token in that
+file instead, so the site changes nothing. The token comes from a file and never from the command
+line, and must be exactly what this command makes (`check_token` in core/authorization.py).
+
 Exit codes: 0 done, 2 refused or failed.
 """
 
@@ -20,12 +25,21 @@ from botsting.core.authorization import (
     DEFAULT_STORE,
     ENVIRONMENTS,
     MAX_DAYS,
+    TOKEN_LENGTH,
     AuthorizationError,
     AuthorizationStore,
     check_proof,
+    check_token,
     new_authorization,
 )
 from botsting.exits import EXIT_FAILED, EXIT_OK
+
+
+class _NoTokenHere(argparse.Action):
+    """`--token VALUE` is refused: a command line can be read by other processes on the machine."""
+
+    def __call__(self, parser: argparse.ArgumentParser, *rest: object) -> None:
+        parser.error("a token is never taken from the command line; put it in a file and give --token-file PATH")
 
 
 def register(commands: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -56,6 +70,16 @@ def register(commands: argparse._SubParsersAction) -> None:  # type: ignore[type
     )  # fmt: skip
     parser.add_argument("--agent", default="", help="the one agent or bot id covered, if the target names one")
     parser.add_argument("--tenant", default="", help="the one tenant or account covered, if the target names one")
+    parser.add_argument(
+        "--token-file", metavar="PATH",
+        help=(
+            "record the authorization with the token in this file instead of a new one, so a site that already "
+            "serves it needs no change (for recording the same permission again, for example with more tools). "
+            "The file holds the token alone; there is no option that takes the token itself"
+        ),
+    )  # fmt: skip
+    # Named so that it is refused in words, and so that `--token` is never read as short for --token-file.
+    parser.add_argument("--token", action=_NoTokenHere, nargs="?", help=argparse.SUPPRESS)
     parser.add_argument("--verify", metavar="ORIGIN", help="check that the origin serves the token, and record it")
     parser.add_argument("--list", action="store_true", help="show the recorded authorizations")
     parser.add_argument("--store", default=str(DEFAULT_STORE), help=f"where they are kept (default {DEFAULT_STORE})")
@@ -65,6 +89,9 @@ def register(commands: argparse._SubParsersAction) -> None:  # type: ignore[type
 def _authorize(args: argparse.Namespace) -> int:
     store = AuthorizationStore(Path(args.store))
     try:
+        if args.token_file is not None and (args.list or args.verify):
+            # Never dropped without a word: the caller would believe a token had been recorded.
+            raise ValueError("--token-file goes with recording an authorization, not with --list or --verify")
         if args.list:
             return _list(store)
         if args.verify:
@@ -75,15 +102,40 @@ def _authorize(args: argparse.Namespace) -> int:
         return EXIT_FAILED
 
 
+def read_token_file(path: str) -> str:
+    """The token in the file at `path`: the token alone, with at most one line ending after it.
+
+    ValueError, which never repeats what the file holds, when it cannot be read or holds anything else."""
+    try:
+        with open(path, "rb") as file:
+            data = file.read(TOKEN_LENGTH + 3)  # a token and a line ending, and enough more to see there is too much
+    except OSError as exc:
+        raise ValueError(f"could not read the token file {path}: {type(exc).__name__}") from exc
+    alone = f"the token file {path} must hold one token and nothing else (one line ending after it is allowed)"
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError(f"{alone}: it holds bytes that are not plain ASCII text") from None
+    for ending in ("\r\n", "\n"):
+        if text.endswith(ending):
+            text = text[: -len(ending)]
+            break
+    try:
+        return check_token(text)
+    except ValueError as exc:
+        raise ValueError(f"{alone}: {exc}") from exc
+
+
 def _create(store: AuthorizationStore, args: argparse.Namespace) -> int:
     missing = [flag for flag, value in (("origin", args.origin), ("--by", args.by), ("--scope", args.scope), ("--environment", args.environment)) if not value]
     if missing:
         print(f"error: also give {', '.join(missing)}", file=sys.stderr)
         return EXIT_FAILED
+    token = read_token_file(args.token_file) if args.token_file is not None else None
     authorization = new_authorization(
         args.origin, args.by, args.scope, args.environment, args.days,
         allowed_tools=[*args.tool, *args.live_tool], agent_id=args.agent, tenant=args.tenant,
-        live_tools=args.live_tool,
+        live_tools=args.live_tool, token=token,
     )  # fmt: skip
     store.add(authorization)
     print(f"Recorded: {authorization.authorized_by} authorizes testing {authorization.origin}")
@@ -106,6 +158,8 @@ def _create(store: AuthorizationStore, args: argparse.Namespace) -> int:
     print()
     print(f"  {authorization.challenge_line()}")
     print()
+    if token is not None:
+        print("That is the token from the file given, not a new one: a site that already serves it needs no change.")
     print(f"Then run: botsting authorize --verify {authorization.origin}")
     print(f"Keep it there while you scan: it is checked again each time a scan starts. Store: {store.path}")
     return EXIT_OK

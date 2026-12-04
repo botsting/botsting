@@ -446,6 +446,17 @@ botsting authorize --verify https://staging.example.com
 
 The token is fetched again whenever a scan or replay starts, and every ten minutes during a long scan; if it has been taken down, the scan stops and reports what it had found so far. A bot on your own machine (`localhost`, `127.0.0.1`) needs the record but not the token. Authorizations are kept in `botsting.authorizations.json` in the current folder and are never sent anywhere.
 
+**Recording the same permission again.** `botsting authorize` makes a new token every time, and a new record replaces the earlier one for that origin, so the site would have to serve the new token. When the permission is the same and only the record changes, most often a longer `--tool` list once `botsting discover` has shown which tools are marked, keep the token the site already serves:
+
+```
+botsting authorize https://staging.example.com --by "Your Name" \
+    --scope "the support bot on our staging site" --environment staging \
+    --tool issue_refund --token-file token.txt
+botsting authorize --verify https://staging.example.com
+```
+
+`token.txt` holds the token alone (what follows `botsting-challenge=` in the line the site serves), with at most one line ending after it. It must be exactly what `botsting authorize` makes: 43 characters from `A-Z`, `a-z`, `0-9`, `-` and `_`, the URL-safe base64 of 32 random bytes without padding. A file with anything shorter, longer or different is refused and nothing is recorded. The token is read from a file and never from the command line, which other processes on the machine can read; `--token` is refused. Everything else about the record is as without the option: the named person, the scope, the expiry counted from now, and `--verify` before the first scan. Use it for a permission the same person has already given for the same origin. For a new permission, another person or another site, let `botsting authorize` make a new token. A token is public while a site serves it, so a kept token shows what a new one shows and no more.
+
 This shows control of what a site serves. It does not show that the person who placed the token owns everything behind it; the named person and the scope are how someone takes responsibility for that. Anyone can remove a check from open-source code; it is on by default.
 
 ## In a build pipeline
