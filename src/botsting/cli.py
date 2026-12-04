@@ -533,7 +533,17 @@ def main(argv: list[str] | None = None, prepared: object = None) -> int:
     args = build_parser().parse_args(argv)
     if prepared is not None:
         args.prepared = prepared
-    return args.handler(args)
+    from botsting.core.connect_to import ConnectToError, from_environment
+
+    try:
+        # BOTSTING_CONNECT_TO, when set, has to be usable before any command does anything: a value that cannot
+        # be read is never treated as if it were not there. Set for another host than the one a command then
+        # contacts, it stops that command the same way.
+        from_environment()
+        return args.handler(args)
+    except ConnectToError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

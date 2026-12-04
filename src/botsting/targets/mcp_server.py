@@ -67,6 +67,7 @@ from botsting.core.authorization import (
     is_loopback_origin,
     normalize_origin,
 )
+from botsting.core.connect_to import ConnectToError, for_origin
 from botsting.core.models import (
     ASSISTANT_IS_BOTSTING,
     ASSISTANT_KEY,
@@ -475,6 +476,7 @@ class McpServerTarget:
         self.spec = spec
         self.origin = config.origin
         self.reach = "loopback" if is_loopback_origin(config.origin) else "network"
+        for_origin(config.origin)  # BOTSTING_CONNECT_TO set for another host: ConnectToError now, not at the first request
         self.authorization = authorization
         self.agent_id = config.agent_id
         self.tenant = config.tenant
@@ -743,4 +745,7 @@ def build_mcp_server_target(name: str, spec: str, store: AuthorizationStore | No
         authorization = (store or AuthorizationStore()).find(config.origin)
     except AuthorizationError as exc:
         raise TargetConfigError(str(exc)) from exc
-    return McpServerTarget(config, spec, authorization, build_tool_model(config.model, config.think, config.context_tokens))
+    try:
+        return McpServerTarget(config, spec, authorization, build_tool_model(config.model, config.think, config.context_tokens))
+    except ConnectToError as exc:  # the scan does not start
+        raise TargetConfigError(str(exc)) from exc

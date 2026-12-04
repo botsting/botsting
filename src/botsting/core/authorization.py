@@ -338,10 +338,17 @@ async def check_proof_async(
     url = authorization.challenge_url()
     if not url.startswith("https://"):
         return ProofResult(False, "proof of control is only accepted over https://")
+    from botsting.core.connect_to import ConnectToError, pinned  # it imports this module
+
+    try:
+        # With BOTSTING_CONNECT_TO set: fetched from the address it gives, the certificate still checked against the name.
+        through = pinned(authorization.origin, transport if transport is not None else _transport)
+    except ConnectToError as exc:
+        return ProofResult(False, str(exc))  # set for another host: nothing is fetched
 
     async def fetch() -> ProofResult:
         async with httpx.AsyncClient(
-            transport=transport if transport is not None else _transport,
+            transport=through,
             timeout=_FETCH_SECONDS,
             follow_redirects=False,
             trust_env=False,  # like the scan's own traffic: a proxy from the environment must not answer for the origin

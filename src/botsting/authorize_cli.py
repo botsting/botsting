@@ -32,6 +32,7 @@ from botsting.core.authorization import (
     check_token,
     new_authorization,
 )
+from botsting.core.connect_to import for_origin
 from botsting.exits import EXIT_FAILED, EXIT_OK
 
 
@@ -174,6 +175,7 @@ def _verify(store: AuthorizationStore, origin: str) -> int:
     if authorization.expired(now):
         print(f"error: the authorization for {authorization.origin} expired at {authorization.expires_at}", file=sys.stderr)
         return EXIT_FAILED
+    for_origin(authorization.origin)  # BOTSTING_CONNECT_TO set for another host: an error (a ValueError), nothing is fetched
     result = check_proof(authorization)
     if not result.ok:
         print(f"Not verified: {result.detail}", file=sys.stderr)

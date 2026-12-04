@@ -252,6 +252,7 @@ def ask_harness(
         new_authorization,
         normalize_origin,
     )
+    from botsting.core.connect_to import ConnectToError, for_origin
     from botsting.harness import KEY_ENV
     from botsting.targets.base import (
         NotAuthorizedError,
@@ -270,6 +271,10 @@ def ask_harness(
         raise QuickError("give the chat address without a ? or # part")
     name = name or "quick-" + _NAME.sub("-", parts.netloc).strip("-")
     message = (message or "").strip() or "Hello"
+    try:
+        for_origin(origin)  # BOTSTING_CONNECT_TO set for another host: stop here, before anyone is asked anything
+    except ConnectToError as error:
+        raise QuickError(str(error)) from error
 
     # 1. Permission, before anything is sent.
     store = AuthorizationStore()
