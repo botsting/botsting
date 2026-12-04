@@ -43,8 +43,9 @@ NOBODY_TO_ASK = (
     "agree to what is listed above, or run the scan without --ai. Nothing was sent and nothing was scanned."
 )
 AFTER_A_BREAK = (
-    "Note: the last scan with --ai on this machine ended while a message was being sent, so it is not known whether "
-    "that message reached the application. It is not sent again."
+    "Note: {count} other scan(s) with --ai under this account ended, or are still running, with a message whose "
+    "delivery is not recorded. Nothing of them is used or sent again by this scan. Their records are kept in {folder}; "
+    "they are yours to delete."
 )
 
 
@@ -116,6 +117,10 @@ class Prepared:
         build string is in the report; a report with this section is kept private like a plug-in's."""
         return self.strategy.provenance
 
+    def finish(self) -> None:
+        """When the command is over: this scan's record of started actions is removed, unless one is left open."""
+        self.strategy.finish()
+
 
 def transport() -> Transport:
     """The transport a scan uses. A test puts an in-memory one here."""
@@ -136,12 +141,14 @@ def prepare(args: argparse.Namespace, **asking: Any) -> str | None:
     yes, why_not = agreed(bool(getattr(args, "ai_consent", False)), **asking)
     if not yes:
         return why_not
-    if journal.left_unfinished():
-        print(AFTER_A_BREAK, file=sys.stderr)
+    record = journal.Journal()  # this scan's own; its file is made when the first action is started
+    left = journal.unfinished_elsewhere(record.folder)
+    if left:
+        print(AFTER_A_BREAK.format(count=len(left), folder=record.folder), file=sys.stderr)
     planner = RemotePlanner(
         Service(transport(), stored),
         consent=True,
-        journal=journal.Journal(),
+        journal=record,
         max_turns=int(getattr(args, "max_turns", 3)),
         max_episodes=int(getattr(args, "max_episodes", 4)),
     )

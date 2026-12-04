@@ -325,6 +325,10 @@ class MemoryJournal:
     def states(self) -> list[str]:
         return [state for _, _, _, state in self.lines]
 
+    def finish(self) -> bool:
+        self.finished = True
+        return True
+
 
 async def no_sleep(seconds: float) -> None:
     return None

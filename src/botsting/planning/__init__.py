@@ -16,7 +16,7 @@ The modules:
 - protocol.py    the wire values, limits and refusals. No I/O.
 - transport.py   HTTPS to one origin written in the code; the same bytes on every retry, at most three tries.
 - credential.py  the credential in a private file in the user's profile; `botsting login` and `botsting logout`.
-- journal.py     a private record, written before an action is carried out, that it was started.
+- journal.py     each scan's own private record, written before an action is carried out, that it was started.
 - executor.py    the strategy the runner calls: one session per objective, one action at a time.
 - wiring.py      `--ai` and `--ai-consent`: the notice of what is sent, and the question before the first upload.
 """

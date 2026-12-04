@@ -176,6 +176,10 @@ class RemotePlanner:
             self.ended = end.cause
         return _result(objective, run.episodes, run.step, end.cause)
 
+    def finish(self) -> None:
+        """When the scan is over: its record of started actions is removed, unless an action in it has no outcome."""
+        self._journal.finish()
+
 
 class _Run:
     """One objective: its session, its steps, and what the runner's channel recorded."""

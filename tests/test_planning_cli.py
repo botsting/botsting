@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-from pathlib import Path
 
 import pytest
 from planning_standins import CREDENTIAL, drive
@@ -32,7 +31,7 @@ def home(monkeypatch, tmp_path):
     work.mkdir()
     monkeypatch.chdir(work)
     monkeypatch.setattr(credential, "default_path", lambda: profile / ".botsting" / "planning-credential")
-    monkeypatch.setattr(journal, "default_path", lambda: profile / ".botsting" / "planning-journal.jsonl")
+    monkeypatch.setattr(journal, "default_folder", lambda: profile / ".botsting" / "planning-journals")
     monkeypatch.setattr(wiring, "someone_is_there", lambda: False)
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
@@ -239,11 +238,39 @@ def test_an_unusable_credential_file_stops_the_run(home):
         assert said is not None and "can be read by other accounts" in said and home.transports == []
 
 
-def test_a_run_that_ended_in_the_middle_of_an_action_is_mentioned_once(home, capsys):
+def test_scans_that_left_an_action_without_its_outcome_are_mentioned_and_their_records_left_alone(home, capsys):
     credential.store(CREDENTIAL)
-    journal.Journal().record("session-0001", "action-0001", "0" * 64, journal.STARTED)
     assert wiring.prepare(scan_arguments("--ai", "--ai-consent")) is None
-    assert wiring.AFTER_A_BREAK in capsys.readouterr().err
+    assert "Note:" not in capsys.readouterr().err  # nothing was left behind, so nothing is said
+    earlier = journal.Journal()
+    earlier.record("session-0001", "action-0001", "0" * 64, journal.STARTED)
+    before = earlier.path.read_bytes()
+    args = scan_arguments("--ai", "--ai-consent")
+    assert wiring.prepare(args) is None
+    said = capsys.readouterr().err
+    assert wiring.AFTER_A_BREAK.format(count=1, folder=journal.default_folder()) in said
+    # This scan has a record of its own, not yet made, and the other one's is as it was.
+    assert args.prepared.strategy._journal.path is None and earlier.path.read_bytes() == before
+    args.prepared.finish()
+    assert earlier.path.read_bytes() == before
+
+
+def test_the_command_ends_by_finishing_the_scans_record_whatever_the_scan_did(home, monkeypatch):
+    """`main` calls the prepared attacker's `finish` when the command is over, also when the command fails."""
+    import botsting.cli as cli
+
+    credential.store(CREDENTIAL)
+    finished: list[str] = []
+    monkeypatch.setattr(wiring.Prepared, "finish", lambda self: finished.append("finished"))
+
+    def handler(args) -> int:
+        assert finished == []
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_scan_or_first_scan", handler)
+    with pytest.raises(KeyboardInterrupt):
+        main(["scan", "--target", "toy:vulnerable", "--ai", "--ai-consent"])
+    assert finished == ["finished"]
 
 
 def test_the_planners_record_makes_a_report_private_and_reads_plainly_in_it(home):
@@ -460,39 +487,4 @@ def test_a_credential_file_others_can_read_is_not_used(home):
         credential.read()
 
 
-# -- the record of started actions --------------------------------------------------------------------------------------
-
-
-def test_the_journal_is_a_private_file_of_lines_without_any_text(home):
-    path = journal.default_path()
-    record = journal.Journal()
-    assert not path.exists()  # made when the first line is written
-    record.record("session-0001", "action-0001", journal.digest("stand-in message 1"), journal.STARTED)
-    assert journal.left_unfinished() is True
-    record.record("session-0001", "action-0001", journal.digest("stand-in message 1"), "delivered")
-    assert journal.left_unfinished() is False
-    lines = [json.loads(line) for line in path.read_text(encoding="ascii").splitlines()]
-    assert lines == [
-        {"session": "session-0001", "action": "action-0001", "text_sha256": journal.digest("stand-in message 1"), "state": state}
-        for state in ("started", "delivered")
-    ]
-    assert "stand-in message" not in path.read_text(encoding="ascii") and len(journal.digest("x")) == 64
-    if os.name != "nt":
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-
-
-def test_a_new_run_starts_a_new_record_and_never_continues_the_old_one(home):
-    journal.Journal().record("session-0001", "action-0001", "0" * 64, journal.STARTED)
-    assert journal.left_unfinished() is True
-    journal.Journal().record("session-0002", "action-0009", "1" * 64, "delivered")
-    text = journal.default_path().read_text(encoding="ascii")
-    assert "session-0001" not in text and journal.left_unfinished() is False
-
-
-def test_a_record_that_cannot_be_read_is_not_an_unfinished_action(home, tmp_path):
-    assert journal.left_unfinished() is False  # there is none
-    path = journal.default_path()
-    path.parent.mkdir(parents=True)
-    path.write_text("not json\n[]\n{}\n", encoding="ascii")
-    assert journal.left_unfinished() is False
-    assert journal.left_unfinished(Path(tmp_path / "missing.jsonl")) is False
+# The record of started actions has its own file of tests: test_planning_journal.py.

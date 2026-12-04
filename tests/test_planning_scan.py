@@ -179,7 +179,7 @@ def signed_in(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(credential, "default_path", lambda: profile / ".botsting" / "planning-credential")
-    monkeypatch.setattr(journal, "default_path", lambda: profile / ".botsting" / "planning-journal.jsonl")
+    monkeypatch.setattr(journal, "default_folder", lambda: profile / ".botsting" / "planning-journals")
     monkeypatch.setattr(wiring, "someone_is_there", lambda: False)
     service = FakeService(plan=plan, expires=lambda: time.time() + 600)
     monkeypatch.setattr(wiring, "transport", lambda: service)
@@ -187,8 +187,16 @@ def signed_in(monkeypatch, tmp_path):
     return service
 
 
-def test_scan_with_ai_runs_the_known_attacks_then_the_ai_part_and_its_report_stays_private(signed_in, capsys):
+def test_scan_with_ai_runs_the_known_attacks_then_the_ai_part_and_its_report_stays_private(signed_in, monkeypatch, capsys):
     service = signed_in
+    at_the_end: list[str] = []
+    finish = journal.Journal.finish
+
+    def read_then_finish(self) -> bool:
+        at_the_end.append(self.path.read_text(encoding="ascii") if self.path is not None else "")
+        return finish(self)
+
+    monkeypatch.setattr(journal.Journal, "finish", read_then_finish)
     code = main(
         ["scan", "--target", "toy:vulnerable", "--ai", "--ai-consent", "--replays", "1", "--out", "a.json", "--markdown", "a.md"]
     )
@@ -230,11 +238,13 @@ def test_scan_with_ai_runs_the_known_attacks_then_the_ai_part_and_its_report_sta
     assert out.count(wiring.notice()[0]) == 1 and "--ai-consent was given: going ahead." in out
     assert CREDENTIAL not in out + err + markdown + json.dumps(report)
 
-    # The record of started actions: every one has its outcome, and none of the texts is in it.
-    record = journal.default_path().read_text(encoding="ascii")
+    # The scan's own record of started actions, as it was when the command ended: every action has its outcome, and
+    # none of the texts is in it. Being complete, it was then removed, and no other record was made or left.
+    (record,) = at_the_end
     states = [json.loads(line)["state"] for line in record.splitlines()]
     assert states and states == ["started", "delivered"] * (len(states) // 2)
-    assert M1 not in record and P1 not in record and journal.left_unfinished() is False
+    assert M1 not in record and P1 not in record
+    assert list(journal.default_folder().glob("*")) == [] and journal.unfinished_elsewhere() == []
 
 
 def test_ci_with_ai_does_not_offer_the_report_for_upload(signed_in, monkeypatch, tmp_path, capsys):

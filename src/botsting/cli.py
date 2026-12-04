@@ -572,6 +572,10 @@ def main(argv: list[str] | None = None, prepared: object = None) -> int:
                     return _not_run(why_not)  # whatever --fail-on says, like a plug-in that cannot be prepared
                 print(why_not, file=sys.stderr)
                 return EXIT_INCONCLUSIVE
+            try:
+                return args.handler(args)
+            finally:
+                args.prepared.finish()  # this scan's record of started actions goes, unless one has no outcome
         return args.handler(args)
     except ConnectToError as exc:
         refused = getattr(args, "refused", None)  # a command that reports its failures in a form of its own (discover --json)
