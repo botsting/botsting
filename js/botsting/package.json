@@ -1,11 +1,14 @@
 {
   "name": "botsting",
-  "version": "0.1.0",
-  "description": "BotSting's test harness for JavaScript bots, under the short name. It re-exports botsting-harness. The scanner itself is a Python tool: pip install botsting.",
+  "version": "0.2.0",
+  "description": "BotSting for JavaScript projects: `npx botsting scan` runs the BotSting scanner (the Python package botsting, which it finds and never installs on its own), and the package re-exports botsting-harness, the test harness for JavaScript bots.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "index.js",
   "types": "index.d.ts",
+  "bin": {
+    "botsting": "bin/botsting.js"
+  },
   "exports": {
     ".": {
       "types": "./index.d.ts",
@@ -15,6 +18,8 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "launcher.js",
+    "bin/botsting.js",
     "README.md",
     "LICENSE"
   ],

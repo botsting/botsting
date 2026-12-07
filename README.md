@@ -15,6 +15,8 @@ pipx install botsting         # or with pipx
 
 From a checkout of this repository, `uv tool install .` or `pipx install .` installs the code as it is there.
 
+JavaScript projects: `npx botsting scan`. It runs this scanner (it finds the Python install, and prints the steps if there is none), with the same arguments and exit codes; see [js/botsting](js/botsting/README.md).
+
 That installs the command. A bot that uses the drop-in harness (below) imports the library, so the library has to be installed where the bot runs as well, in the bot's own environment:
 
 ```
