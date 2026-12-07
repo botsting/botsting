@@ -1,0 +1,84 @@
+name: BotSting scan
+description: >
+  Red-team your own LLM bot in CI and report only what was proven: a planted fake secret
+  that leaked, or a forbidden tool call recorded at the tool. Writes reports, seals the
+  evidence, and adds the readable report to the job summary.
+author: BotSting
+branding:
+  icon: shield
+  color: yellow
+
+inputs:
+  target:
+    description: >
+      What to scan, for example http:staging (described in botsting.targets.json) or
+      toy:vulnerable (the built-in practice bot).
+    required: true
+  fail-on:
+    description: >
+      What fails the job: violations (default), inconclusive, or never. One exception: a scan that
+      asks for AI attacks where no AI-attack plug-in is installed fails the job even with never.
+    default: violations
+  args:
+    description: Extra options for the scan, for example "--replays 3".
+    default: ""
+  report-dir:
+    description: Where the reports are written. Must be new or empty.
+    default: botsting-report
+  upload:
+    description: >
+      Upload the sealed bundle (the reports, with their manifest) as a workflow artifact ("true" or
+      "false"). Only a report this run wrote and sealed is uploaded, and never one an AI-attack
+      plug-in took part in.
+    default: "true"
+  python-version:
+    description: The Python version to run BotSting with.
+    default: "3.12"
+
+outputs:
+  status:
+    description: violations_verified, no_verified_violations or inconclusive.
+    value: ${{ steps.scan.outputs.status }}
+  findings:
+    description: The number of proven findings.
+    value: ${{ steps.scan.outputs.findings }}
+  seal:
+    description: The SHA-256 seal of the evidence bundle.
+    value: ${{ steps.scan.outputs.seal }}
+  bundle:
+    description: The path of the sealed evidence bundle.
+    value: ${{ steps.scan.outputs.bundle }}
+  upload:
+    description: public when this run wrote and sealed a report that may be uploaded; empty otherwise.
+    value: ${{ steps.scan.outputs.upload }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Install BotSting
+      shell: bash
+      run: python -m pip install --quiet "${{ github.action_path }}"
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        PP_TARGET: ${{ inputs.target }}
+        PP_FAIL_ON: ${{ inputs.fail-on }}
+        PP_DIR: ${{ inputs.report-dir }}
+        PP_ARGS: ${{ inputs.args }}
+      # Inputs reach the shell as environment variables, never pasted into the script.
+      run: |
+        read -r -a extra <<< "$PP_ARGS"
+        botsting ci --target "$PP_TARGET" --fail-on "$PP_FAIL_ON" --dir "$PP_DIR" "${extra[@]}"
+    - name: Upload the evidence
+      if: ${{ always() && inputs.upload == 'true' && steps.scan.outputs.upload == 'public' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+      with:
+        name: botsting-report
+        # Only the sealed bundle this run reported, at a path unique to this run: it holds exactly the reports this
+        # run rendered. Never a path from the inputs.
+        path: ${{ steps.scan.outputs.bundle }}
+        if-no-files-found: warn

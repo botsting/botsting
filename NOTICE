@@ -1,0 +1,7 @@
+BotSting
+Copyright 2026 the BotSting authors.
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+Attack texts reused from other projects keep their own licences and notices, kept with each collection under
+src/botsting/attacks/collections/.
