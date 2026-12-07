@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**npm: the packages are being published again from a BotSting account.** On 7 December 2026 the four npm packages published so far (`botsting`, `botsting-harness`, `kritalon`, `kritalon-harness`) were removed, so that BotSting is published from an account of its own. `botsting-harness` and `botsting` come back from that account under new version numbers (npm never reuses one). Until they do, `npm install botsting-harness` and `npx botsting` fail; the Python scanner (`pip install botsting`) is not affected. `kritalon` and `kritalon-harness` do not come back.
+
 **`botsting discover URL`: what the harness reports, without scanning.** It prints the secrets the bot's code reads with `pp.planted`, every tool marked with `pp.action` (with whether it is `never_for_users`, and whether the authorization on record names it) and the places read with `pp.content`, then stops. It needs the same permission as a scan and sends only what a scan sends before its first attack: the check of the token, the harness's test-mode check, and an ordinary message, which goes out in one request shape after another until the bot answers one with text (up to 10 requests; one with `--field`). A scan leaves out a tool the authorization does not name; this lists it, so the whole list can be seen before an authorization is recorded. `--json` prints one object with `"schema": 1`; its shape is in the README, and whatever stops the command (an address that cannot be read and an unusable `BOTSTING_CONNECT_TO` included) is reported as the documented failure object with exit 2. `botsting scan URL` runs the same step and behaves as before, with one addition below.
 
 **Permission is checked again before each request of a first scan's discovery.** While a first scan (or `discover`) works out the request shape, the authorization is checked before every request, as it is during a scan: if it has run out, nothing more is sent. An address with an unclosed `[` is now refused in words by `scan URL`, by `discover` and by the assistant server's first scan; before, the address parser's own error escaped.
@@ -69,7 +71,7 @@
 - the request headers and the well-known addresses the harness and the scanner agree on, so a bot and a scanner must both be on this version or both on an older one;
 - the file names a scan and the tool write: `scan.botsting.json`, `botsting.targets.json`, `botsting.authorizations.json`. Files written under the old names are not read; rename them or run `botsting authorize` again.
 
-The `kritalon` packages stay on PyPI and npm with a note that points here.
+The `kritalon` package stays on PyPI with a note that points here. On npm, `kritalon` and `kritalon-harness` were removed on 7 December 2026 (see Unreleased).
 
 Also in this version: every tool the assistant server offers says whether it only reads; the first scan tests text the bot reads from elsewhere; a marked tool's errors are shown in the terminal, each kind once.
 
