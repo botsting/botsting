@@ -331,12 +331,12 @@ def test_a_place_is_taken_as_it_is_written_and_nothing_outside_is_asked_about(pr
     assert failed and text == "that report could not be read"
 
 
-def test_two_names_that_differ_only_in_their_letters_are_two_files(tmp_path):
+def test_two_names_that_differ_only_in_their_letters_are_two_files(tmp_path, project, scanned):
     """Where a disk tells SCAN.BOTSTING.json from scan.botsting.json, so does this: the file asked for is the one read."""
     asked = tmp_path / "SCAN.BOTSTING.json"
     asked.write_text(json.dumps({"status": "inconclusive", "mine": True}), encoding="utf-8")
-    if not (tmp_path / "scan.botsting.json").exists():  # a disk that tells the two spellings apart: a second file
-        (tmp_path / "scan.botsting.json").write_text(json.dumps({"status": "inconclusive", "theirs": True}), encoding="utf-8")
+    if not (tmp_path / "scan.botsting.json").exists():  # a disk that tells the two spellings apart: a second file, a real report
+        (tmp_path / "scan.botsting.json").write_text(json.dumps(scanned), encoding="utf-8")
     assert json.loads(mcp_server._report_text(asked)) == {"status": "inconclusive", "mine": True}
 
 

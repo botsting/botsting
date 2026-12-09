@@ -495,7 +495,9 @@ def _report_place(root: Path, given: str) -> Path:
     way is looked at without being followed, so that no link is followed and nothing outside the project is asked
     about. The answer never repeats what was given."""
     asked = Path(given)
-    if not asked.parts or asked.is_absolute() or asked.drive or asked.anchor or ":" in given or any(part in ("..", ".") for part in asked.parts):
+    # A backslash is refused everywhere: on Windows it separates folders, elsewhere it is part of a name, and the same
+    # place should not mean two things.
+    if not asked.parts or asked.is_absolute() or asked.drive or asked.anchor or ":" in given or chr(92) in given or any(part in ("..", ".") for part in asked.parts):
         raise ToolError(_NO_SUCH_PLACE)
     if chr(0) in given or any(part != part.rstrip(" .") for part in asked.parts):
         # Windows drops a space or a dot at the end of a name in one place and keeps it in another, so a name ending
