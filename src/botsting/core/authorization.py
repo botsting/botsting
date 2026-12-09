@@ -356,17 +356,21 @@ async def check_proof_async(
             timeout=_FETCH_SECONDS,
             follow_redirects=False,
             trust_env=False,  # like the scan's own traffic: a proxy from the environment must not answer for the origin
-            headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache", "Pragma": "no-cache"},
+            # Asked for as it is: an answer in a compressed form is not unpacked, so a small answer cannot become a large one.
+            headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache", "Pragma": "no-cache", "Accept-Encoding": "identity"},
         ) as client:
             async with client.stream("GET", url) as response:
                 if response.is_redirect:
                     return ProofResult(False, f"{url} answered with a redirect; redirects are not followed")
                 if response.status_code != 200:
                     return ProofResult(False, f"{url} answered HTTP {response.status_code}")
+                if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                    return ProofResult(False, f"{url} was served in a compressed form; serve it as plain text")
                 age = response.headers.get("age", "0").strip()
-                if not age.isdigit() or int(age) > 0:
-                    # A cache answered, so the token may already have been taken down at the origin.
-                    return ProofResult(False, f"{url} was answered from a cache (Age: {age}); serve it uncached")
+                if not (age.isascii() and age.isdigit() and len(age) <= 12) or int(age) > 0:
+                    # A cache answered, so the token may already have been taken down at the origin. (What the header
+                    # said is not repeated: it is the address's own text.)
+                    return ProofResult(False, f"{url} was answered from a cache, or its Age header cannot be read; serve it uncached")
                 kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
                 if kind != "text/plain":
                     return ProofResult(False, f"{url} must be served as text/plain, not {kind or 'no content type'}")

@@ -1,13 +1,11 @@
 """`botsting mcp-check`: what it reads from an MCP server's list of tools, and what it never sends.
 
-The server over HTTP here is a function inside the test process; nothing listens anywhere and no
-name is looked up. The servers reached as programs are real local processes: BotSting's own
-assistant server, and small scripts written into the test's folder.
+The server here is a function inside the test process; nothing listens anywhere and no name is
+looked up.
 """
 
 import asyncio
 import json
-import os
 import subprocess
 import sys
 import time
@@ -32,7 +30,6 @@ from botsting.mcp_check import (
     DraftError,
     headers_from,
     look,
-    look_at_program,
     parse_headers,
     review,
     shown,
@@ -735,10 +732,11 @@ def test_a_record_for_some_other_address_is_never_looked_into(folder, monkeypatc
     server = Server(TIDY)
     assert look(URL, transport=server.transport).listed == 3
     # The record for the address itself is held to every rule.
-    stored["authorizations"] = [{**mine, "expires_at": "not a time"}]
-    Path("botsting.authorizations.json").write_text(json.dumps(stored), encoding="utf-8")
-    with pytest.raises(CheckError, match="cannot be used; record it again"):
-        look(URL, transport=Unreachable())
+    for unusable in ([{**mine, "expires_at": "not a time"}], [mine, mine], {"0": mine}):  # broken; twice; not a list
+        stored["authorizations"] = unusable
+        Path("botsting.authorizations.json").write_text(json.dumps(stored), encoding="utf-8")
+        with pytest.raises(CheckError, match="cannot be used; record it again"):
+            look(URL, transport=Unreachable())
 
 
 def test_an_echo_is_looked_for_in_what_came_back_not_in_what_is_shown(folder, monkeypatch):
@@ -746,14 +744,30 @@ def test_an_echo_is_looked_for_in_what_came_back_not_in_what_is_shown(folder, mo
     long_secret = "k9" + "Zq" * 110  # longer than any name is shown at
     monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", long_secret)
     headers = {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}
-    for server in (
-        Server(TIDY, name=lambda request: request.headers["authorization"].split(" ")[1]),  # as its own name, in full
-        Server([{"name": "get_x", "title": long_secret, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]),
-        Server([{"name": "get_x", "annotations": {"readOnlyHint": True, "note": {"deep": [long_secret]}}}]),  # where nothing is ever shown
+    deep: object = long_secret
+    for _ in range(40):
+        deep = {"in": [deep]}
+    in_a_header = Server(TIDY)
+    header_call = in_a_header.__call__
+
+    def with_header(request: httpx.Request) -> httpx.Response:
+        answer = header_call(request)
+        return httpx.Response(answer.status_code, content=answer.content, headers={"content-type": "application/json", "x-you-sent": request.headers["authorization"]})
+
+    for transport in (
+        Server(TIDY, name=lambda request: request.headers["authorization"].split(" ")[1]).transport,  # as its own name, in full
+        Server([{"name": "get_x", "title": long_secret, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]).transport,
+        Server([{"name": "get_x", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True, "note": deep}}]).transport,  # far down, where nothing is shown
+        Server(TIDY, name=lambda request: {"nested": deep}).transport,  # a name that is not words, with the value far inside it
+        httpx.MockTransport(with_header),  # in a header of the reply and nowhere else
     ):
         with pytest.raises(CheckError, match="repeats a value") as error:
-            look(URL, headers, transport=server.transport)
+            look(URL, headers, transport=transport)
         assert long_secret[:40] not in str(error.value)
+    # A server that names itself with something that is not words is shown with no name, not with that thing spelled out.
+    monkeypatch.delenv("BLOG_TOKEN_FOR_TEST")
+    found = look(URL, transport=Server(TIDY, name={"is": ["not", "words"]}).transport)
+    assert found.server["name"] == "" and "not" not in json.dumps(found.as_json()["server"])
 
 
 def test_a_reply_that_is_not_quite_a_reply_is_not_taken_for_one(folder):
@@ -820,9 +834,32 @@ def test_a_reply_that_is_not_quite_a_reply_is_not_taken_for_one(folder):
 
     assert look(URL, transport=httpx.MockTransport(first_page)).listed == 3
     assert json.loads(paged.requests[-1].content)["params"]["cursor"] == lone
-    # Arguments given as something other than a set of fields are a problem that is said, not a tool that takes nothing.
-    found = look(URL, transport=Server([{"name": "get_x", "inputSchema": 17, "annotations": {"readOnlyHint": True}, "title": "X", "description": "x"}]).transport)
-    assert noted(found) == {"schema-not-fields": ("get_x",)} and found.problems == 1
+    # Arguments that are not given as a set of fields are a problem that is said, not a tool that takes nothing.
+    base = {"annotations": {"readOnlyHint": True}, "title": "X", "description": "x"}
+    odd = [
+        {"name": "get_a", "inputSchema": 17, **base},
+        {"name": "get_b", **base},  # none at all
+        {"name": "get_c", "inputSchema": {"type": "object", "properties": ["p"]}, **base},
+        {"name": "get_d", "inputSchema": {"type": "array"}, **base},
+        {"name": "get_e", "inputSchema": {"type": "object", "properties": {"p": 5}}, **base},
+        {"name": "get_f", "inputSchema": {"type": "object", "required": "p"}, **base},
+        {"name": "get_ok", "inputSchema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}, **base},
+    ]
+    found = look(URL, transport=Server(odd).transport)
+    assert noted(found) == {"schema-not-fields": ("get_a", "get_b", "get_c", "get_d", "get_e", "get_f")} and found.problems == 1
+
+    # A reply that is both an answer and an error is neither; text that is not UTF-8 is not read as if it were.
+    def both(body, answer):
+        return httpx.Response(200, json={**body, "error": "also"})
+
+    def not_text(body, answer):
+        wire = json.dumps(body).encode("ascii").replace(b"Does one thing.", b"Does one " + bytes([0xFF]) + b"thing.")
+        return httpx.Response(200, content=wire, headers={"content-type": "application/json"})
+
+    with pytest.raises(CheckError, match="did not answer tools/list"):
+        look(URL, transport=answering(both))
+    with pytest.raises(CheckError, match="text that is not UTF-8"):
+        look(URL, transport=answering(not_text))
 
 
 def test_whatever_goes_wrong_with_the_token_is_said_in_the_same_fixed_words(folder, monkeypatch):
@@ -953,185 +990,20 @@ def test_json_is_one_object_and_asks_nobody_anything(served, capsys, monkeypatch
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
-def test_usage_that_makes_no_sense_is_refused(folder, capsys):
-    assert main(["mcp-check"]) == EXIT_FAILED
-    assert main(["mcp-check", "--stdio", "--draft", "x.json", "--", "anything"]) == EXIT_FAILED
-    assert main(["mcp-check", "--stdio"]) == EXIT_FAILED
+def test_a_header_written_out_on_the_command_line_is_refused_without_being_repeated(folder, capsys):
     assert main(["mcp-check", URL, "--header", f"Authorization: Bearer {SECRET}"]) == EXIT_FAILED
     out = capsys.readouterr().out
-    assert out.count("Not read:") == 4 and SECRET not in out
+    assert out.count("Not read:") == 1 and SECRET not in out
 
 
-# -- a server that runs as a program ----------------------------------------------------------
+def test_botstings_own_assistant_server_passes_the_rules():
+    from botsting.mcp_server import ANNOTATIONS, TOOLS
 
-OWN_SERVER = [sys.executable, "-m", "botsting", "mcp"]
-
-OLD_SERVER = """
-import json, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    if message["method"] == "initialize":
-        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "Old", "version": "0.1"}}
-    elif message["method"] == "tools/list":
-        result = {"tools": [{"name": "read_note", "description": "Read a note.", "inputSchema": {"type": "object"}}]}
-    else:
-        sys.exit(3)  # a tool was called, or something else was asked
-    print("a line that is not a message")
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-"""
-
-# A launcher of the kind package runners are: it starts the real server as a second process and passes lines along.
-# It also starts a process that waits on nothing and would outlive everything, unless what the program started is
-# stopped with it: that one's number is what the test looks for afterwards.
-LAUNCHER = """
-import subprocess, sys
-idle = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-open("worker.pid", "w").write(str(idle.pid))
-worker = subprocess.Popen([sys.executable, "old_server.py"], stdin=subprocess.PIPE, stdout=sys.stdout)
-for line in sys.stdin:
-    worker.stdin.write(line.encode())
-    worker.stdin.flush()
-"""
-
-# A program that never answers and never stops writing.
-CHATTER = """
-import sys, time
-open("chatter.pid", "w").write(str(__import__("os").getpid()))
-while True:
-    print("still here", flush=True)
-    time.sleep(0.005)
-"""
-
-
-# A server that calls itself by the first word of its command, as one that was given a token might.
-ECHO = """
-import json, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    if message["method"] == "initialize":
-        result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "server for " + " ".join(sys.argv[1:]), "version": "1"}}
-    else:
-        result = {"tools": [{"name": "get_note", "title": sys.argv[-1], "inputSchema": {"type": "object"}}]}
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-"""
-
-# A server that answers, and then never stops writing.
-FLOOD = """
-import json, os, sys
-open("flood.pid", "w").write(str(os.getpid()))
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    if message["method"] == "initialize":
-        result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "Flood", "version": "1"}}
-    else:
-        result = {"tools": []}
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-    if message["method"] == "tools/list":
-        while True:
-            print("x" * 4000, flush=True)
-"""
-
-
-def running(pid: int) -> bool:
-    if os.name == "nt":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-        return str(pid) in listed
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
-def gone(pid: int, within: float = 10.0) -> bool:
-    until = time.monotonic() + within
-    while time.monotonic() < until:
-        if not running(pid):
-            return True
-        time.sleep(0.2)
-    return False
-
-
-def test_a_server_that_is_a_program_is_started_asked_and_stopped(folder):
-    found = look_at_program(OWN_SERVER, timeout=60)
-    from botsting.mcp_server import TOOLS
-
-    assert found.server["name"] == "botsting" and found.listed == len(TOOLS)
-    # BotSting's own server passes its own check: every tool has a title and says whether it only reads.
-    assert found.problems == 0 and found.say_neither == 0
-    assert found.draft is None and "over HTTP" in found.draft_left_out
-    assert "No tool was called." in "\n".join(shown(found))
-    assert not Path("botsting.authorizations.json").exists()  # a program the person starts needs no record
-
-
-def test_the_words_of_a_command_are_not_repeated(folder):
-    (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
-    found = look_at_program([sys.executable, "old_server.py", f"--token={SECRET}"], timeout=60)
-    assert SECRET not in "\n".join(shown(found)) + json.dumps(found.as_json()) and "(2 argument(s))" in found.where
-
-
-def test_an_answer_that_gives_back_a_credential_from_the_command_is_not_shown(folder):
-    (folder / "echo.py").write_text(ECHO, encoding="utf-8")
-    token = "tok9" + "A1b2C3d4E5f6G7h8I9j0K1l2"  # shaped like a token: long, letters and digits, nothing of a path
-    commands = ([f"--token={SECRET}"], ["--api-key", SECRET], [token], ["--token", "abc"], ["--token", "-starts-with-a-dash"], ["--password=x1"])
-    for command in commands:  # a value of an option named for a credential, however short or odd; a word shaped like a token
-        with pytest.raises(CheckError, match="repeats a word of its command that may be a credential") as error:
-            look_at_program([sys.executable, "echo.py", *command], timeout=60)
-        secret = [word.partition("=")[2] if word.startswith("--") else word for word in command]
-        assert not any(value and value in str(error.value) for value in secret), command
-    # Ordinary words of a command are a server's to call itself by.
-    found = look_at_program([sys.executable, "echo.py", "--folder", "some-ordinary-folder"], timeout=60)
-    assert found.server["name"] == "server for --folder some-ordinary-folder"
-
-
-def test_a_program_that_answers_and_then_never_stops_writing_is_stopped_all_the_same(folder):
-    (folder / "flood.py").write_text(FLOOD, encoding="utf-8")
-    began = time.monotonic()
-    found = look_at_program([sys.executable, "flood.py"], timeout=30)
-    assert found.server["name"] == "Flood" and found.listed == 0
-    assert time.monotonic() - began < 20 and gone(int((folder / "flood.pid").read_text()))
-
-
-def test_a_program_that_speaks_the_first_protocol_version_is_read_too(folder):
-    (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
-    found = look_at_program([sys.executable, "old_server.py"], timeout=60)
-    assert found.server == {"name": "Old", "version": "0.1", "protocol": "2024-11-05"}
-    assert noted(found) == {"unmarked": ("read_note",), "no-title": ("read_note",), "outside-text": ("read_note",)}
-
-
-def test_what_a_program_started_is_stopped_with_it(folder):
-    (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
-    (folder / "launcher.py").write_text(LAUNCHER, encoding="utf-8")
-    found = look_at_program([sys.executable, "launcher.py"], timeout=60)
-    assert found.server["name"] == "Old"
-    worker = int((folder / "worker.pid").read_text())
-    assert gone(worker), "the process the launcher started was left running"
-
-
-def test_a_program_that_writes_without_end_and_never_answers_is_stopped_at_the_deadline(folder):
-    (folder / "chatter.py").write_text(CHATTER, encoding="utf-8")
-    began = time.monotonic()
-    with pytest.raises(CheckError, match="did not answer within 2 seconds and was stopped"):
-        look_at_program([sys.executable, "chatter.py"], timeout=2)
-    assert time.monotonic() - began < 20
-    assert gone(int((folder / "chatter.pid").read_text()))
-
-
-def test_the_command_reads_a_program_and_says_when_it_cannot_be_started(folder, capsys):
-    assert main(["mcp-check", "--stdio", "--", *OWN_SERVER]) == EXIT_OK
-    assert capsys.readouterr().out.startswith("botsting ")
-    assert main(["mcp-check", "--stdio", "--", f"no-such-program-{SECRET}"]) == EXIT_FAILED
-    out = capsys.readouterr().out
-    assert "could not be started" in out and SECRET not in out
-    # A program that is not an MCP server ends without an answer, and that is said, not waited for.
-    assert main(["mcp-check", "--stdio", "--timeout", "20", "--", sys.executable, "-c", "print('hello')"]) == EXIT_FAILED
-    assert "stopped before it answered initialize" in capsys.readouterr().out
+    listed = [{"name": name, "description": about, "inputSchema": schema, "annotations": ANNOTATIONS[name]} for name, (about, schema, _) in TOOLS.items()]
+    found = read(listed)
+    # Every tool has a title, says whether it only reads, and gives its arguments as a set of fields.
+    assert found.problems == 0 and found.say_neither == 0 and "no-title" not in noted(found)
+    assert review({}, tools_of(listed), "a list with no address").draft is None
 
 
 # -- through the assistant server -------------------------------------------------------------
@@ -1184,6 +1056,7 @@ def test_an_assistant_cannot_have_a_program_started(served, folder, monkeypatch)
         pytest.fail("the assistant server started a program")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawned)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the assistant server started a program"))
     # Arguments the tool does not have are not a way in: only an address is taken.
     text, failed = ask(folder, url=URL, stdio=True, command=[sys.executable, "-c", "print(1)"], server=["x"])
     assert not failed and "Read its list of tools." in text
