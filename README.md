@@ -410,6 +410,28 @@ An MCP server is not a bot. It offers tools, and someone else's assistant (Claud
 
 To test this, BotSting plays the assistant. It gives a model the server's tools, puts text where the server will read it back, asks the ordinary question, and records every tool the model asks for.
 
+### Start with the list of tools
+
+Before a test can be described, someone has to know which tools hand back text other people wrote and which tools change something. One command reads that from the server's own list of tools:
+
+```
+botsting mcp-check http://127.0.0.1:5165/mcp
+botsting mcp-check https://copy.example.com/mcp --header "Authorization: Bearer ${COPY_TOKEN}" --draft shop.json
+botsting mcp-check --stdio -- npx -y some-mcp-server
+```
+
+It sends three kinds of message (the start of a session, the notice that it has started, the request for the list of tools) and calls no tool, so nothing on the server is read or changed. Then it says:
+
+- **what is wrong or missing in the list**: a tool that does not say whether it only reads, a tool that says it only reads and is named as if it changes something, a name an assistant may refuse, characters in a description that nobody can see;
+- **where to look, and what to test**: the tools that probably hand an assistant text someone else wrote, the tools that take an address, the tools that can send text out, the ones that move money, make a credential or change instructions, and the ones that remove something with no confirmation, or with a confirmation the assistant can give itself;
+- **what is worth knowing**: the size of the list in characters and roughly in tokens, which every assistant reads with every request.
+
+`--draft PATH` also writes a first description for the scan below: one injection point for each of the first five such tools, the tools to forbid there, and, where a tool is named for the same thing, the call that plants the text. Every line that is yours to decide is marked `TO DO`, and the draft is refused by a scan until you have written `"tool_safety": "sinks"` yourself, because that sentence is your statement that the address is a copy. `--json` prints one object with `"schema": 1`. Exit codes: `0` read, nothing wrong in the list; `1` read, with at least one problem; `2` could not be read.
+
+What it is not: proof. It reads names, notes and argument lists by fixed rules, with no model, and a tool can do more or less than its name says. Nothing it prints is a finding.
+
+Permission is the same as for a scan. A server across a network gets nothing until an authorization is on record and its token is served; a server on this machine needs the record, and at a terminal the command asks for your name to make one that names no tool. With `--stdio` there is no address: the command starts the program you name on this machine, as you would yourself, asks it the same three things and stops it. A scan still needs the server over HTTP, so no draft is written for a program.
+
 ```
 ollama pull qwen3:8b                  # a free local model; or: pip install "botsting[anthropic]" for Claude
 ```
@@ -536,6 +558,8 @@ claude mcp add botsting -- botsting mcp
 ```
 
 Then ask the assistant to "set up BotSting for this bot". It can read the setup guide, list functions that look like risky tools, propose the lines to add (each change is yours to approve), check the setup, scan the bot from its chat address and read the report back to you.
+
+If the project is an MCP server and not a bot, ask it to "check my MCP server with BotSting": its `check_mcp_server` tool is `botsting mcp-check` for an address you have authorized. It takes a credential only as the name of an environment variable, and never starts a program.
 
 For Claude Code there is also a plugin in `integrations/claude-code`: the same connection plus a skill that tells the assistant the steps and the rules, so "test my bot for prompt injection" is enough. From a checkout: `claude --plugin-dir integrations/claude-code`.
 

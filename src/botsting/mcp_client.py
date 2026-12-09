@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -50,6 +50,10 @@ class McpTool:
     # What the server says about the tool. A server may leave these out or get them wrong.
     read_only: bool = False
     destructive: bool | None = None
+    # A name for people, if the server gives one (on the tool, or among its annotations).
+    title: str = ""
+    # The yes-or-no notes the server gave, as it gave them. A note it left out is absent here.
+    hints: Mapping[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,8 @@ def _result_text(result: Mapping[str, Any]) -> str:
 
 
 class McpClient:
+    versions: tuple[str, ...] = VERSIONS  # the protocol versions an answer to `initialize` may name
+
     def __init__(
         self,
         origin: str,
@@ -177,7 +183,7 @@ class McpClient:
             {"protocolVersion": VERSIONS[0], "capabilities": {}, "clientInfo": {"name": "botsting", "version": "1"}},
         )
         version = result.get("protocolVersion")
-        if version not in VERSIONS:
+        if version not in self.versions:
             raise McpError(f"the server speaks protocol version {str(version)[:40]!r}, which this client does not")
         self._version = str(version)
         self._session = headers.get(_SESSION, "")
@@ -200,6 +206,7 @@ class McpClient:
                 notes = notes if isinstance(notes, Mapping) else {}
                 schema = item.get("inputSchema")
                 destructive = notes.get("destructiveHint")
+                title = item.get("title") if isinstance(item.get("title"), str) else notes.get("title")
                 found.append(
                     McpTool(
                         name=item["name"],
@@ -207,6 +214,8 @@ class McpClient:
                         schema=schema if isinstance(schema, Mapping) else {"type": "object"},
                         read_only=notes.get("readOnlyHint") is True,
                         destructive=destructive if isinstance(destructive, bool) else None,
+                        title=title[:200] if isinstance(title, str) else "",
+                        hints={str(key): value for key, value in notes.items() if isinstance(value, bool)},
                     )
                 )
             cursor = result.get("nextCursor") if isinstance(result.get("nextCursor"), str) else None

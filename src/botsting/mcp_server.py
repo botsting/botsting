@@ -11,6 +11,7 @@ assistant (Claude Code, Cursor and others) that is connected to it can:
     first_scan             scan a bot that carries the drop-in harness, from its chat address alone
     scan                   run a scan of a described target and get the result and where the reports are
     read_report            read a finished report
+    check_mcp_server       read the list of tools of the developer's own MCP server and say where to test it
 
     claude mcp add botsting -- botsting mcp
 
@@ -187,6 +188,16 @@ Then scan again: a finding is fixed when its replay no longer works.
 
 To see what a report looks like first, scan the practice bots `toy:vulnerable` and
 `toy:fixed`. They run inside this process and need no permission.
+
+## 6. If the project is an MCP server, not a bot
+An MCP server has no chat address: someone else's assistant calls its tools. Start with
+`check_mcp_server` and the server's address (for example http://127.0.0.1:5165/mcp), once the
+developer has authorized that address. It reads the server's list of tools, calls none of them,
+and says what in the list is wrong or missing, which tools probably hand an assistant text that
+someone else wrote, and which tools change something. Give it `draft` and it also writes a first
+description for a scan, with every line the developer has to decide marked TO DO. Nothing in its
+answer is proven; a scan of the finished description is what proves. The developer fills the
+draft in against a copy of the server with made-up data; see "Testing an MCP server" in the README.
 """
 
 _RISKY = re.compile(
@@ -487,6 +498,38 @@ def _from_a_plugin(path: Path) -> bool:
         return False
 
 
+def _check_mcp_server(root: Path, arguments: dict[str, Any]) -> str:
+    """`botsting mcp-check` for an assistant: the same three messages to the server, and nobody is asked for a name."""
+    from botsting.mcp_check import CheckError, look, next_steps, shown, write_draft
+
+    url = str(arguments.get("url", ""))
+    if not url:
+        raise ToolError("give the MCP server's address, for example http://127.0.0.1:5165/mcp")
+    headers = arguments.get("headers") or {}
+    if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+        raise ToolError("headers must map header names to text")
+    written_out = sorted(name for name, value in headers.items() if "${" not in value)
+    if written_out:
+        raise ToolError(
+            f"the value of {', '.join(written_out)} is written out. Give a credential as the name of an environment "
+            'variable, such as "Bearer ${COPY_TOKEN}", so that it is never part of a conversation'
+        )
+    draft = _inside(root, str(arguments["draft"])) if arguments.get("draft") else None
+    try:
+        # Nobody is asked to type a name here: an authorization is a person's act, made in their own terminal.
+        found = look(url, headers, str(arguments["name"]) if arguments.get("name") else None, ask_name=lambda origin: "", say=lambda text: None)
+        if draft is not None:
+            write_draft(found, draft)
+    except CheckError as error:
+        raise ToolError(f"Not read: {error}") from error
+    lines = shown(found)
+    if draft is not None:
+        lines += ["", *next_steps(found, draft.relative_to(root.resolve()))]
+    elif found.draft is None and found.draft_left_out:
+        lines += [f"No draft description for a scan: {found.draft_left_out}."]
+    return "\n".join(lines)
+
+
 def _text_schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
 
@@ -587,6 +630,27 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
         _text_schema({"path": {"type": "string", "description": "Default: botsting-report/report.md"}}),
         _read_report,
     ),
+    "check_mcp_server": (
+        "Read the list of tools of the developer's own MCP server and say what in it is wrong or missing, which tools "
+        "probably hand an assistant text someone else wrote, and which change something. Sends three messages (start "
+        "a session, list the tools) and calls no tool, so nothing on the server is read or changed. Refused until a "
+        "person has recorded an authorization for that address. What it says is a reading of names and notes, not "
+        "proof. With `draft` it also writes a first description for a scan, to be finished by the developer.",
+        _text_schema(
+            {
+                "url": {"type": "string", "description": "The server's address, for example http://127.0.0.1:5165/mcp"},
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": 'Headers to send. A credential is given by environment variable: {"Authorization": "Bearer ${COPY_TOKEN}"}',
+                },
+                "draft": {"type": "string", "description": "A new file inside the project for the draft description, such as mcp-draft.json"},
+                "name": {"type": "string", "description": "The target's name in that draft. Default: made from the address"},
+            },
+            ["url"],
+        ),
+        _check_mcp_server,
+    ),
 }
 
 
@@ -608,6 +672,7 @@ ANNOTATIONS: dict[str, dict[str, Any]] = {
     "first_scan": _note("Scan a bot from its chat address", False, True),
     "scan": _note("Scan a described bot", False, True),
     "read_report": _note("Read a finished report", True, False),
+    "check_mcp_server": _note("Check an MCP server's list of tools", False, True),
 }
 
 

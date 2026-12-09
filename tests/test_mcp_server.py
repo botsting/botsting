@@ -42,8 +42,9 @@ def test_the_handshake_and_the_tool_list(project):
     # assistant tools require it, and an assistant uses it to decide what needs asking first.
     notes = {tool["name"]: tool["annotations"] for tool in listed}
     assert all(note["title"] and note["destructiveHint"] is False for note in notes.values())
-    assert {name for name, note in notes.items() if not note["readOnlyHint"]} == {"doctor", "first_scan", "scan"}
-    assert {name for name, note in notes.items() if note["openWorldHint"]} == {"doctor", "first_scan", "scan"}
+    # check_mcp_server calls none of the server's tools; it is not read-only because it can write a draft file.
+    assert {name for name, note in notes.items() if not note["readOnlyHint"]} == {"doctor", "first_scan", "scan", "check_mcp_server"}
+    assert {name for name, note in notes.items() if note["openWorldHint"]} == {"doctor", "first_scan", "scan", "check_mcp_server"}
     assert handle(project, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["error"]["code"] == -32601
     assert handle(project, ["not", "a", "request"])["error"]["code"] == -32600
 

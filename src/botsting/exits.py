@@ -13,6 +13,7 @@ the other codes mean is each command's own; the table below is the whole list:
     sterile-check    0 sterile; 1 a live action is present; 2 usage error
     check-seal       0 intact; 1 the bundle was changed or its outbound log cannot be relied on
     discover         0 printed what the harness reported; 2 could not
+    mcp-check        0 read the list of tools, nothing wrong in it; 1 read it, with a problem; 2 could not read it
     authorize        0 done; 2 could not
     init             0 wrote the description; 2 could not
     seal             0 sealed; 2 could not
