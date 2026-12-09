@@ -481,8 +481,10 @@ def _entry(entry: Path) -> str:
         return ""
     except (OSError, ValueError) as error:
         raise ToolError(_NOT_READ) from error
-    junctions = (getattr(stat, "IO_REPARSE_TAG_SYMLINK", None), getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None))
-    if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_reparse_tag", 0) or None) in junctions:
+    # A Windows junction is not a symbolic link to stat, but carries a reparse tag. Elsewhere there is no such tag.
+    tag = getattr(info, "st_reparse_tag", 0)
+    junctions = {getattr(stat, name) for name in ("IO_REPARSE_TAG_SYMLINK", "IO_REPARSE_TAG_MOUNT_POINT") if hasattr(stat, name)}
+    if stat.S_ISLNK(info.st_mode) or (tag and tag in junctions):
         raise ToolError(_LINK)
     return "file" if stat.S_ISREG(info.st_mode) else "folder" if stat.S_ISDIR(info.st_mode) else "other"
 

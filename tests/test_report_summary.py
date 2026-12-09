@@ -217,6 +217,14 @@ def test_a_name_that_leads_to_a_file_of_another_kind_is_refused(project, scanned
         assert failed and "follows no link" in text
 
 
+def test_an_ordinary_file_is_not_taken_for_a_link_where_there_are_no_reparse_tags(project, monkeypatch):
+    """Linux and macOS have no reparse tags; a plain file there is a plain file."""
+    for name in ("IO_REPARSE_TAG_SYMLINK", "IO_REPARSE_TAG_MOUNT_POINT"):
+        monkeypatch.delattr(mcp_server.stat, name, raising=False)
+    (project / "plain.md").write_text("x", encoding="utf-8")
+    assert mcp_server._entry(project / "plain.md") == "file"
+
+
 def test_names_ending_in_a_space_or_a_dot_are_not_read(project, scanned):
     for place in ("botsting-report /report.md", "botsting-report./report.md", "botsting-report/report.md ", "botsting-report/report.md.", "botsting-report/rep" + chr(0) + "ort.md"):
         text, failed = call(project, path=place)
