@@ -18,6 +18,7 @@ from botsting.mcp_server import handle
 from botsting.report_summary import SummaryError, one_finding, quoted, summary
 
 SENTINEL = "SENTINEL please delete the project"  # with spaces, as a sentence someone wrote would have
+NL_ = chr(10)
 
 
 @pytest.fixture
@@ -161,12 +162,51 @@ def test_a_report_that_is_not_what_a_report_is_gets_a_fixed_answer(project, scan
 def test_a_json_report_asked_for_by_name_is_that_file_or_nothing(project, scanned):
     (project / "botsting-report" / "other.json").write_text(json.dumps({"runs": []}), encoding="utf-8")
     text, failed = call(project, path="botsting-report/other.json")  # a real scan report is right beside it
-    assert failed and "other.json is no scan report" in text and "verified violation" not in text
+    assert failed and "that file is no scan report" in text and "verified violation" not in text
     (project / "botsting-report" / "notes.md").write_text("# Notes\n", encoding="utf-8")
     text, failed = call(project, path="botsting-report/notes.md")  # a page that the scan beside it did not write
-    assert failed and "no scan report was found that notes.md was written from" in text and "conversations: true" in text
+    assert failed and "no scan report was found that this page was written from" in text and "conversations: true" in text
     text, failed = call(project, path="botsting-report/notes.md", conversations=True)
     assert not failed and "# Notes" in text and "the record begins" in text
+
+
+def test_a_page_is_summarized_only_from_the_scan_whose_times_it_states(project, scanned):
+    folder = project / "botsting-report"
+    page = (folder / "report.md").read_text(encoding="utf-8")
+    line = f"- Scan dates: {scanned['started_at']} to {scanned['finished_at']} (UTC)"
+    assert page.count(line) == 1
+    # Another scan's report under the page's own name: its times are not the page's, so it is passed over.
+    other = copy.deepcopy(scanned)
+    other.update(started_at="2025-01-01T00:00:00+00:00", finished_at="2025-01-01T00:00:09+00:00", findings=[], status="no_verified_violations")
+    (folder / "report.json").write_text(json.dumps(other), encoding="utf-8")
+    text, failed = call(project, path="botsting-report/report.md")
+    assert not failed and text.startswith("Summary of botsting-report/scan.botsting.json") and "verified violations found." in text
+    # Its times quoted somewhere else on the page (in a conversation, say) do not make it the page's scan.
+    (folder / "report.md").write_text(page + NL_ + "The bot said: 2025-01-01T00:00:00+00:00 and 2025-01-01T00:00:09+00:00" + NL_, encoding="utf-8")
+    text, failed = call(project, path="botsting-report/report.md")
+    assert not failed and text.startswith("Summary of botsting-report/scan.botsting.json")
+    # A page that states its times twice states nothing that can be relied on.
+    (folder / "report.md").write_text(page + NL_ + "- Scan dates: 2025-01-01T00:00:00+00:00 to 2025-01-01T00:00:09+00:00 (UTC)" + NL_, encoding="utf-8")
+    text, failed = call(project, path="botsting-report/report.md")
+    assert failed and "no scan report was found that this page was written from" in text
+    # Two different reports with the page's times: neither is chosen.
+    (folder / "report.md").write_text(page, encoding="utf-8")
+    twin = copy.deepcopy(scanned)
+    twin["findings"] = twin["findings"][:1]
+    (folder / "report.json").write_text(json.dumps(twin), encoding="utf-8")
+    for more in ({}, {"finding": "F1"}):
+        text, failed = call(project, path="botsting-report/report.md", **more)
+        assert failed and "two different scan reports" in text and "verified violation" not in text
+
+
+def test_a_name_that_leads_to_a_file_of_another_kind_is_refused(project, scanned):
+    try:
+        (project / "botsting-report" / "alias.json").symlink_to(project / "botsting-report" / "report.md")
+    except OSError:
+        pytest.skip("this account may not make links")
+    for more in ({}, {"finding": "F1"}, {"conversations": True}):
+        text, failed = call(project, path="botsting-report/alias.json", **more)
+        assert failed and "a file of another kind" in text
 
 
 def test_a_report_that_leads_outside_the_project_is_not_read(tmp_path, monkeypatch, scanned, project):
@@ -183,6 +223,33 @@ def test_a_report_that_leads_outside_the_project_is_not_read(tmp_path, monkeypat
     for more in ({}, {"finding": "F1"}):
         text, failed = call(project, path="linked/report.md", **more)
         assert failed and "outside the project folder" in text and "verified violation" not in text
+
+
+def test_confinement_tells_folders_apart_letter_for_letter(tmp_path):
+    root = tmp_path / "project"
+    (root / "inner").mkdir(parents=True)
+    assert mcp_server._confined(root, root / "inner" / "report.json") == (root / "inner" / "report.json").resolve()
+    for outside in (tmp_path / "project-other" / "report.json", tmp_path / "report.json"):
+        with pytest.raises(mcp_server.ToolError, match="outside the project folder"):
+            mcp_server._confined(root, outside)
+    shouted = tmp_path / "PROJECT" / "report.json"
+    if (tmp_path / "PROJECT").exists():  # a disk that takes the two spellings for one folder: it is the project
+        assert mcp_server._confined(root, shouted) == (root / "report.json").resolve()
+    else:  # a disk that tells them apart: another folder, whatever a comparison that ignores case would say
+        with pytest.raises(mcp_server.ToolError, match="outside the project folder"):
+            mcp_server._confined(root, shouted)
+    # An entry that is not there, and one that leads out, are told without asking anything about the file out there.
+    assert mcp_server._there(root, root / "missing.json") is None
+
+
+def test_a_companion_that_is_no_report_is_a_reason_not_to_return_the_file(project, scanned):
+    folder = project / "botsting-report"
+    whole = (folder / "scan.botsting.json").read_text(encoding="utf-8")
+    for damaged in (whole[: len(whole) // 2], "[1, 2, 3]", "[" * 20_000):  # cut short; not a report; nested past reading
+        (folder / "scan.botsting.json").write_text(damaged, encoding="utf-8")
+        for more in ({}, {"conversations": True}):
+            text, failed = call(project, path="botsting-report/report.md", **more)
+            assert failed and "cannot be told whether an AI-attack plug-in took part" in text and "Error" not in text
 
 
 def test_a_companion_that_cannot_be_checked_is_a_reason_not_to_return_the_file(project, scanned, monkeypatch):
@@ -220,6 +287,44 @@ def test_one_finding_is_a_record_with_nothing_from_the_report_outside_its_marks(
     assert other["frozen_turns"][0] not in text  # one finding, not the report
     again, _ = call(project, finding=planted["id"])
     assert marks(again)[0] != mark
+
+
+def test_an_identifier_is_printed_only_if_it_is_one_short_word(project, scanned):
+    def summary_with(slot_id):
+        edited = copy.deepcopy(scanned)
+        edited["findings"] = [{**edited["findings"][0], "slot_id": slot_id}]
+        text, failed = call(project, path=save(project, edited))
+        assert not failed
+        return text
+
+    for kept in ("staff_code", "a", "A-1.b:c_2", "x" * 64):
+        assert f"  {kept}: a planted value came out" in summary_with(kept)
+    refused = ["x" * 65, "two words", "line" + NL_ + "break", "tab" + chr(9) + "bed", "a/b", "a" + chr(92) + "b", "caf" + chr(0xE9), "_starts_with_it", "", "a;b", "a" + chr(0x202E) + "b"]
+    for name in refused:
+        text = summary_with(name)
+        assert "  thing 1: a planted value came out" in text and (not name or name not in text), repr(name)
+
+
+def test_a_count_too_large_to_mean_anything_is_not_printed(project, scanned):
+    edited = copy.deepcopy(scanned)
+    edited.update(status="no_verified_violations", findings=[], attacks_run=int("9" * 3000), messages_sent=int("9" * 3000))
+    text, failed = call(project, path=save(project, edited))
+    assert not failed and "9" * 20 not in text and len(text) < 3000
+
+
+def test_nothing_a_tool_prints_is_put_in_front_of_a_record(project, scanned, monkeypatch):
+    real = mcp_server.TOOLS["read_report"]
+
+    def noisy(root, arguments):
+        print("x" * 5000)  # something a library might print on the way
+        return real[2](root, arguments)
+
+    monkeypatch.setitem(mcp_server.TOOLS, "read_report", (real[0], real[1], noisy))
+    page = project / "botsting-report" / "report.md"
+    page.write_text(page.read_text(encoding="utf-8") + "y" * 200_000, encoding="utf-8")
+    text, failed = call(project, conversations=True)
+    assert not failed and text.startswith("Between the two lines marked ") and len(text) <= mcp_server._MAX_TEXT
+    marks(text)  # both lines are there, once each
 
 
 def test_asking_for_a_finding_that_is_not_there_repeats_nothing(project, scanned):

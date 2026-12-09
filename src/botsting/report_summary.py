@@ -1,28 +1,34 @@
 """What the assistant server says about a finished report.
 
-A report holds the messages written to attack a bot, the texts planted for it to read, what the bot
-said back, the arguments of the calls it made, and error text that came from the bot. An assistant
-that reads a report must not be handed any of that as if it were part of its own conversation.
+A report can hold messages written to attack a bot, texts planted for it to read, what the bot said
+back, the arguments of the calls it made, and error text that came from the bot. An assistant that
+reads a report must not be handed any of that as if it were part of its own conversation.
 
-`summary` therefore prints only three kinds of thing:
+`summary` therefore prints:
 
 - BotSting's own sentences, chosen by what the report's numbers and kinds say;
-- counts, as whole numbers within bounds;
-- identifiers: a finding's id, and the short names the developer gave a secret, a place or a tool
-  in the description of the bot. An identifier is printed only when it is short and made of
-  letters, digits and . _ : - with no space; anything else is replaced by a made-up label. A
-  technique and a title are printed only when BotSting's own list of attacks knows the attack's
-  id, and then from that list, never from the report.
+- counts, held to bounds wherever they are printed or used in a sentence;
+- filtered identifiers from the report: a finding's id of the form F and a number, and a name of a
+  secret, a place or a tool only when it is one short word of letters, digits and . _ : - (a
+  made-up label stands in otherwise);
+- the report's place in the project, the version that wrote it and its finish time, each only when
+  it has the expected form;
+- a technique and a title from BotSting's own list of attacks, looked up by the attack's id.
 
-Reasons, details, errors and stop messages are counted and not quoted: they can carry text that
-came from the bot. What this cannot do is make a report true. A report file that was edited can
-still state wrong counts or names; it cannot put a sentence of its own into the summary.
+It does not render a report's free-text fields. Reasons and errors are counted, an early stop is
+only signalled, and details are left out, because they can carry text that came from the bot. It
+lists up to MOST_OF_A_KIND findings for each of the first MOST_THINGS protected things and counts
+the rest.
+
+What this does not do: prove where a printed identifier came from, or make a report true. A report
+that was edited can state wrong counts and names and select another title from BotSting's list. A
+short word can still mean something to a reader; it cannot be a sentence.
 
 `one_finding` and `whole_report` return report text on request. Everything taken from the report
-is then between two lines that carry a mark made at random for that answer, and the lines before
-and after are fixed words. The room for the text is worked out so that the closing line is always
-there. Whether an assistant then treats that text as data is up to the assistant: the marks make
-it possible, they do not make it certain.
+is then between two lines that carry a mark made at random for that answer, the words outside them
+are fixed, and the text is cut to the room that is left, so the closing line is there. Whether an
+assistant then treats that text as data is up to the assistant: the marks make it possible, they
+do not make it certain.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -114,6 +121,8 @@ def _summary(report: Any, source: str) -> str:
     from botsting import ratings
     from botsting.console import ADVICE
 
+    # Counts that BotSting's own sentences are built from are held to the same bounds as the ones printed here.
+    report = replace(report, attacks_run=_count(report.attacks_run), messages_sent=_count(report.messages_sent))
     where = source if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}(?:/[A-Za-z0-9_.-]{1,80}){0,8}", source) else "the scan's JSON report"
     made = f" by BotSting {report.tool_version}" if isinstance(report.tool_version, str) and _VERSION.fullmatch(report.tool_version) else ""
     when = f", finished {report.finished_at}" if isinstance(report.finished_at, str) and _TIME.fullmatch(report.finished_at) else ""
