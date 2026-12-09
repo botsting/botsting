@@ -88,6 +88,8 @@ from botsting.targets.base import TargetError
 from botsting.targets.http import _NAME, TargetConfigError, _names, _path, _text, targets_file
 
 KIND = "mcp-server"
+# How a line that a person still has to write begins, in a description drafted by `botsting mcp-check --draft`.
+UNFINISHED = "TO DO"
 OWNER = "owner"
 CONTENT = "{content}"
 INSTRUCTIONS = (
@@ -267,6 +269,17 @@ class McpServerConfig:
     confirm_with: str = ""
 
 
+def _unfinished(value: Any) -> bool:
+    """Whether a drafted description still holds a line, or the name of an argument, that a person was to write."""
+    if isinstance(value, str):
+        return value.startswith(UNFINISHED)
+    if isinstance(value, Mapping):
+        return any(_unfinished(key) or _unfinished(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_unfinished(item) for item in value)
+    return False
+
+
 def _mentions(value: Any, token: str) -> bool:
     if isinstance(value, str):
         return token in value
@@ -304,6 +317,12 @@ def parse_config(name: str, raw: Mapping[str, Any], digest: str = "") -> McpServ
     unknown = sorted(set(raw) - _FIELDS)
     if unknown:
         raise TargetConfigError(f"{where}: unknown field(s) {', '.join(unknown)}")
+    if _unfinished(raw):
+        raise TargetConfigError(
+            f"{where} is a draft that is not finished: at least one line still begins with \"{UNFINISHED}\". Each of "
+            "those is a decision that is yours (the address of a copy, the ordinary request, the harmless text, the "
+            "goal, the call that plants the text). Write them, then scan"
+        )
     try:
         origin = normalize_origin(_text(raw, "origin", where))
     except ValueError as exc:

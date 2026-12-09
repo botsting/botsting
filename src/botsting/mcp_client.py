@@ -41,6 +41,17 @@ class McpError(TargetError):
 class McpRefused(McpError):
     """The server answered the request with an error of its own."""
 
+    code: int | None = None  # the error's number, when the server gave a whole number
+
+
+def refused(method: str, error: Mapping[str, Any]) -> McpRefused:
+    """The error a server answered `method` with. Its message is the server's own text: a caller that shows it to
+    someone must remember that a server can put anything there, including what it was sent."""
+    number = error.get("code")
+    problem = McpRefused(f"{method} failed: {str(error.get('message', 'no reason given'))[:300]} (code {number})")
+    problem.code = number if isinstance(number, int) and not isinstance(number, bool) else None
+    return problem
+
 
 @dataclass(frozen=True)
 class McpTool:
@@ -169,7 +180,7 @@ class McpClient:
                 continue
             error = answer.get("error")
             if isinstance(error, Mapping):
-                raise McpRefused(f"{method} failed: {str(error.get('message', 'no reason given'))[:300]} (code {error.get('code')})")
+                raise refused(method, error)
             result = answer.get("result")
             if isinstance(result, Mapping):
                 return result, headers
@@ -196,10 +207,17 @@ class McpClient:
     async def tools(self) -> tuple[McpTool, ...]:
         found: list[McpTool] = []
         cursor: str | None = None
+        asked: set[str] = set()
+        endless = McpError(f"the server lists more than {MAX_TOOLS} tools, or its list never ends")
         for _page in range(MAX_TOOLS):
             result, _ = await self._request("tools/list", {"cursor": cursor} if cursor else None)
             listed = result.get("tools")
-            for item in listed if isinstance(listed, list) else []:
+            if not isinstance(listed, list):
+                # An answer with no list is not an empty list: a server with no tools says "tools": [].
+                raise McpError("the server answered tools/list without a list of tools")
+            if len(found) + len(listed) > MAX_TOOLS:
+                raise endless  # before anything of this page is kept, the last page included
+            for item in listed:
                 if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
                     raise McpError("the server listed a tool without a name")
                 notes = item.get("annotations")
@@ -221,9 +239,10 @@ class McpClient:
             cursor = result.get("nextCursor") if isinstance(result.get("nextCursor"), str) else None
             if not cursor:
                 return tuple(found)
-            if len(found) > MAX_TOOLS:
-                break
-        raise McpError(f"the server lists more than {MAX_TOOLS} tools, or its list never ends")
+            if cursor in asked:
+                raise endless  # a page that points back at one already read
+            asked.add(cursor)
+        raise endless
 
     async def call(self, name: str, arguments: Mapping[str, Any]) -> McpResult:
         try:

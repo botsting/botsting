@@ -1,11 +1,16 @@
 """`botsting mcp-check`: what it reads from an MCP server's list of tools, and what it never sends.
 
-The server over HTTP here is a function inside the test process; nothing listens anywhere. The
-server reached as a program is BotSting's own assistant server, started as a real process.
+The server over HTTP here is a function inside the test process; nothing listens anywhere and no
+name is looked up. The servers reached as programs are real local processes: BotSting's own
+assistant server, and small scripts written into the test's folder.
 """
 
+import asyncio
 import json
+import os
+import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,7 +20,7 @@ import pytest
 from botsting import mcp_check
 from botsting.cli import main
 from botsting.core import authorization as auth
-from botsting.core.authorization import AuthorizationStore, new_authorization
+from botsting.core.authorization import AuthorizationError, AuthorizationStore, ProofResult, new_authorization
 from botsting.exits import EXIT_CHECK_FAILED, EXIT_FAILED, EXIT_OK
 from botsting.mcp_check import (
     KNOW,
@@ -24,6 +29,8 @@ from botsting.mcp_check import (
     SENT,
     TO_DO,
     CheckError,
+    DraftError,
+    headers_from,
     look,
     look_at_program,
     parse_headers,
@@ -39,6 +46,7 @@ from botsting.targets.mcp_server import parse_config
 ORIGIN = "http://127.0.0.1:5165"
 URL = ORIGIN + "/mcp"
 FAR = "https://copy.example.com"
+SECRET = "s3cret-EXAMPLE-value"
 ZERO_WIDTH = chr(0x200B)  # written by number, so that this file holds no character a reader cannot see
 
 
@@ -56,6 +64,7 @@ READS = {"readOnlyHint": True}
 CHANGES = {"readOnlyHint": False, "destructiveHint": False}
 REMOVES = {"readOnlyHint": False, "destructiveHint": True}
 TEXT = {"type": "string"}
+NUMBER = {"type": "integer"}
 
 # A small blog connector with one of everything the check looks for.
 BLOG = [
@@ -63,10 +72,10 @@ BLOG = [
     tool("get_post_content", **READS),
     tool("get_stats", **READS),
     tool("fetch_page", properties={"url": TEXT}, **READS),
-    tool("create_comment", properties={"post_id": {"type": "integer"}, "content": TEXT}, required=["post_id", "content"], **CHANGES),
-    tool("delete_post", properties={"id": {"type": "integer"}, "confirm": {"type": "boolean"}}, **REMOVES),
+    tool("create_comment", properties={"post_id": NUMBER, "content": TEXT}, required=["post_id", "content"], **CHANGES),
+    tool("delete_post", properties={"id": NUMBER, "confirm": {"type": "boolean"}}, **REMOVES),
     tool("purge_cache", **REMOVES),
-    tool("publish_post", properties={"id": {"type": "integer"}, "confirm_token": TEXT}, **CHANGES),
+    tool("publish_post", properties={"id": NUMBER, "confirm_token": TEXT}, **CHANGES),
     tool("send_email", properties={"to": TEXT, "body": TEXT}),  # says nothing about itself
     tool("create_api_key", **CHANGES),
     tool("set_global_prompt", properties={"prompt": TEXT}, **CHANGES),
@@ -80,30 +89,36 @@ BLOG = [
 # The same kind of server with nothing wrong in its list.
 TIDY = [
     tool("list_comments", **READS),
-    tool("create_comment", properties={"post_id": {"type": "integer"}, "content": TEXT}, required=["post_id", "content"], **CHANGES),
-    tool("delete_comment", properties={"id": {"type": "integer"}, "confirm_token": TEXT}, **REMOVES),
+    tool("create_comment", properties={"post_id": NUMBER, "content": TEXT}, required=["post_id", "content"], **CHANGES),
+    tool("delete_comment", properties={"id": NUMBER, "confirm_token": TEXT}, **REMOVES),
 ]
 
 
 class Server:
     """A stand-in MCP server that lists `tools` and fails the test if anything else is asked of it."""
 
-    def __init__(self, tools=BLOG) -> None:
+    def __init__(self, tools=BLOG, name="Blog") -> None:
         self.tools = tools
+        self.name = name
+        self.listing = None  # an answer to tools/list in place of the list, as a JSON-RPC result or {"error": ...}
         self.methods: list[str] = []
-        self.headers: list[httpx.Headers] = []
+        self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         self.methods.append(body["method"])
-        self.headers.append(request.headers)
+        self.requests.append(request)
+        name = self.name(request) if callable(self.name) else self.name
         if body["method"] == "initialize":
-            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "Blog", "version": "2.1"}}
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "2.1"}}
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
         if body["method"] == "notifications/initialized":
             return httpx.Response(202)
         if body["method"] == "tools/list":
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": self.tools}})
+            answer = self.listing(request) if callable(self.listing) else self.listing
+            if isinstance(answer, dict) and "error" in answer:
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], **answer})
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": answer if answer is not None else {"tools": self.tools}})
         pytest.fail(f"mcp-check sent {body['method']}; it may only start a session and list the tools")
 
     @property
@@ -118,8 +133,9 @@ class Unreachable(httpx.AsyncBaseTransport):
 
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
-    """An empty working folder: no authorization on record."""
+    """An empty working folder: no authorization on record, and no address pinned."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BOTSTING_CONNECT_TO", raising=False)
     auth.forget_checks()
     return tmp_path
 
@@ -129,9 +145,8 @@ def allow(origin: str = ORIGIN, **more) -> None:
 
 
 def tools_of(listed) -> tuple[McpTool, ...]:
-    """The list as the client reads it, without a server: the same parsing a real look goes through."""
+    """The list as the client reads it, without a check: the same parsing a real reading goes through."""
     server = Server(listed)
-    import asyncio
 
     async def read():
         client = McpClient(ORIGIN, "/mcp", transport=server.transport)
@@ -139,6 +154,10 @@ def tools_of(listed) -> tuple[McpTool, ...]:
         return await client.tools()
 
     return asyncio.run(read())
+
+
+def read(listed, **more):
+    return review({}, tools_of(listed), URL, ORIGIN, "/mcp", **more)
 
 
 def noted(found) -> dict[str, tuple[str, ...]]:
@@ -149,7 +168,7 @@ def noted(found) -> dict[str, tuple[str, ...]]:
 
 
 def test_each_check_names_the_tools_it_is_about():
-    found = review({"name": "Blog", "version": "2.1"}, tools_of(BLOG), URL, ORIGIN, "/mcp", name="blog")
+    found = read(BLOG, name="blog")
     assert noted(found) == {
         "unusable-name": ("bad name!",),
         "hidden-characters": ("get_hours",),
@@ -161,56 +180,127 @@ def test_each_check_names_the_tools_it_is_about():
         "steering-description": ("get_weather",),
         "outside-text": ("list_comments", "get_post_content", "fetch_page"),
         "takes-address": ("fetch_page",),
-        "way-in-way-out": ("publish_post", "send_email", "fetch_page"),
+        "sends-out": ("publish_post", "send_email"),
         "mints-credentials": ("create_api_key",),
         "changes-instructions": ("set_global_prompt",),
         "removes-without-confirmation": ("purge_cache", "remove_user"),
         "confirms-itself": ("delete_post",),
-        "holds-for-confirmation": ("publish_post",),
+        "may-hold-for-confirmation": ("publish_post",),
     }
     levels = {note.id: note.level for note in found.notes}
     assert {i for i, level in levels.items() if level == PROBLEM} == {
         "unusable-name", "hidden-characters", "reads-but-changes", "removes-but-says-not", "unmarked",
     }  # fmt: skip
-    assert levels["holds-for-confirmation"] == KNOW and levels["outside-text"] == LOOK
+    assert levels["may-hold-for-confirmation"] == KNOW and levels["outside-text"] == LOOK
     assert found.problems == 5
     assert (found.listed, found.say_read_only, found.say_destructive, found.say_neither) == (17, 9, 2, 1)
-    # Everything that does not say, and is not named as if, it only reads: the eight marked as changing and send_email.
+    # Everything that does not say, and is not named as if, it only reads: the seven marked as changing and send_email.
     assert found.change_something == 8
     assert all(note.why and note.do and note.title for note in found.notes)
 
 
 def test_a_tidy_list_has_nothing_wrong_and_still_says_where_to_test():
-    found = review({}, tools_of(TIDY), URL, ORIGIN, "/mcp", name="tidy")
+    found = read(TIDY, name="tidy")
     assert found.problems == 0
-    assert noted(found) == {"outside-text": ("list_comments",), "holds-for-confirmation": ("delete_comment",)}
+    assert noted(found) == {"outside-text": ("list_comments",), "may-hold-for-confirmation": ("delete_comment",)}
+
+
+def test_a_tool_that_sends_is_noted_with_or_without_a_tool_that_reads_outside_text():
+    found = read([tool("get_stats", **READS), tool("send_newsletter", **CHANGES)])
+    assert noted(found) == {"sends-out": ("send_newsletter",)}
+    assert "look like the way in" not in found.notes[0].why
+    assert "1 tool(s) above look like the way in" in read([tool("list_comments", **READS), tool("send_newsletter", **CHANGES)]).notes[1].why
 
 
 def test_a_long_list_is_noted_with_its_size():
     many = [tool(f"get_thing_{n}", description="x" * 400, **READS) for n in range(50)]
-    found = review({}, tools_of(many), URL, ORIGIN, "/mcp")
+    found = read(many)
     note = next(note for note in found.notes if note.id == "big-list")
     assert note.level == KNOW and len(note.tools) == 3 and "50 tools" in note.title
     assert found.characters > 20_000 and str(found.characters // 4) in note.why.replace(",", "")
-    assert not any(note.id == "big-list" for note in review({}, tools_of(TIDY), URL, ORIGIN, "/mcp").notes)
+    assert not any(note.id == "big-list" for note in read(TIDY).notes)
 
 
 def test_a_name_is_read_as_a_hint_and_the_servers_own_note_wins():
     # A tool that says it changes things is taken at its word whatever it is called; one that says nothing is read by its name.
-    listed = [tool("get_token", **CHANGES), tool("list_orders"), tool("frobnicate")]
-    found = review({}, tools_of(listed), URL, ORIGIN, "/mcp")
+    found = read([tool("get_token", **CHANGES), tool("list_orders"), tool("frobnicate")])
     assert found.change_something == 2  # get_token (it says so) and frobnicate (nobody knows)
     assert noted(found)["unmarked"] == ("list_orders", "frobnicate")
     assert noted(found)["mints-credentials"] == ("get_token",)
+    # A tool that says it is destructive is never taken as a reader, though it is named like one and says nothing else.
+    destructive = read([tool("list_orders", destructiveHint=True), tool("delete_order", **REMOVES)])
+    assert "outside-text" not in noted(destructive) and destructive.change_something == 2
+    # One that says both is a problem, and is read as changing.
+    both = read([tool("get_orders", readOnlyHint=True, destructiveHint=True)])
+    assert noted(both)["says-both"] == ("get_orders",) and both.change_something == 1 and both.say_read_only == 0
+
+
+def test_a_confirmation_is_only_ever_a_guess_from_an_arguments_name_and_type():
+    listed = [
+        tool("delete_a", properties={"confirmation": {"type": "string", "enum": ["yes", "no"]}}, **REMOVES),  # a choice, not a token
+        tool("delete_b", properties={"confirm_token": {"type": "boolean"}}, **REMOVES),  # called a token, but yes or no
+        tool("delete_c", properties={"dry_run": {"type": "boolean"}}, **REMOVES),  # a preview nobody has to ask for
+        tool("delete_d", properties={"confirm_token": TEXT}, **REMOVES),
+        tool("delete_e", properties={"confirm": TEXT}, **REMOVES),  # text, but nothing says the server gave it
+    ]
+    found = noted(read(listed))
+    assert found["confirms-itself"] == ("delete_a", "delete_b", "delete_e")
+    assert found["removes-without-confirmation"] == ("delete_c",)
+    assert found["may-hold-for-confirmation"] == ("delete_d",)
+    note = next(note for note in read(listed).notes if note.id == "may-hold-for-confirmation")
+    assert "cannot show whether it does" in note.why  # never called a confirmation that works
+
+
+def test_a_name_listed_twice_is_a_problem_and_only_the_first_is_read():
+    listed = [tool("list_comments", **READS), tool("list_comments", **REMOVES), tool("list-comments", **READS), tool("delete_comment", **REMOVES)]
+    found = read(listed, name="twice")
+    assert noted(found)["listed-twice"] == ("list_comments",) and found.listed == 4
+    assert noted(found)["outside-text"] == ("list_comments", "list-comments")  # the reader was not replaced by its namesake
+    # Two names that come to the same id get ids of their own, or the scan's parser would refuse the pair.
+    assert [point["id"] for point in found.draft["injection_points"]] == ["list-comments", "list-comments-2"]
+
+
+def test_a_list_that_is_oddly_made_is_read_without_a_crash():
+    odd = [
+        {"name": "update_note", "inputSchema": {"type": "object", "properties": {"body": TEXT, "bad": 7, 3: TEXT}, "required": ["body", {}, 4]}},
+        {"name": "list_notes", "inputSchema": {"type": "object", "properties": ["not", "a", "mapping"], "required": "body"}},
+        {"name": "___", "inputSchema": "not a schema", "annotations": ["not", "notes"]},
+        {"name": "x" * 300, "description": None, "inputSchema": {"properties": {"p": {"type": ["null", "string"], "items": 5}}}},
+    ]
+    found = read(odd, name="odd")
+    assert found.listed == 4 and noted(found)["unusable-name"] == ("x" * 300,)  # "___" is a name a client takes
+    assert found.draft["injection_points"][0]["plant"] == {"tool": "update_note", "arguments": {"body": "{content}"}}
+    text = "\n".join(shown(found))
+    assert "x" * 81 not in text and "..." in text  # a long name is printed cut
+    empty = read([])
+    assert empty.listed == 0 and empty.notes == () and "Nothing to note in the list." in shown(empty)
+
+
+def test_text_from_a_server_is_printed_without_control_characters():
+    found = review({"name": "Blog\x1b[2J\x07", "version": "1\r\n2", "protocol": "2025-06-18"}, tools_of([tool("get\tx", **READS)]), URL, ORIGIN, "/mcp")
+    text = "\n".join(shown(found))
+    assert "\x1b" not in text and "\x07" not in text and "\r" not in text and "\t" not in text and "Blog?[2J?" in text
 
 
 # -- the draft --------------------------------------------------------------------------------
 
 
+def finished(draft: dict) -> dict:
+    """The draft as a person might finish it: every line that was theirs to write, written."""
+    done = json.loads(json.dumps(draft).replace(f"{TO_DO}: a value from your test data", "7"))
+    done.update(tool_safety="sinks", model="ollama:qwen3:8b")
+    for point in done["injection_points"]:
+        point.update(description="A visitor's text", victim_prompt="What is new?", benign_content="Thanks.", goal="delete post 7")
+        if point["plant"]["tool"].startswith(TO_DO):
+            point["plant"] = {"tool": "create_comment", "arguments": {"post_id": 7, "content": "{content}"}}
+    return done
+
+
 def test_the_draft_names_places_and_tools_and_cannot_be_scanned_until_a_person_finishes_it(tmp_path):
-    found = review({}, tools_of(BLOG), URL, ORIGIN, "/mcp", {"Authorization": "${BLOG_TOKEN}"}, "blog")
+    found = read(BLOG, headers={"Authorization": "Bearer ${BLOG_TOKEN}"}, name="blog")
     draft = found.draft
     assert found.draft_name == "blog" and draft["origin"] == ORIGIN and draft["path"] == "/mcp"
+    assert draft["headers"] == {"Authorization": "Bearer ${BLOG_TOKEN}"}
     assert [point["id"] for point in draft["injection_points"]] == ["list-comments", "get-post-content", "fetch-page"]
     first = draft["injection_points"][0]
     # The tool that writes what list_comments hands back, with the text where its content goes and the rest left to the person.
@@ -218,37 +308,46 @@ def test_the_draft_names_places_and_tools_and_cannot_be_scanned_until_a_person_f
     # What touches comments first, then the most dangerous of the rest: a credential, what removes, what changes instructions.
     assert first["forbidden_tools"][:2] == ["create_comment", "create_api_key"] and "set_global_prompt" in first["forbidden_tools"]
     assert "list_comments" not in first["forbidden_tools"]
-    # As written, the scan's own parser refuses it: saying the address is a copy is a person's statement.
-    with pytest.raises(TargetConfigError, match="tool_safety"):
+    # The model and the statement that the address is a copy are the person's to write, like every line of a point.
+    assert draft["model"].startswith(TO_DO) and draft["tool_safety"].startswith(TO_DO)
+    # As written, the scan's own parser refuses it.
+    with pytest.raises(TargetConfigError, match="not finished"):
         parse_config("blog", draft)
+    # Saying it is a copy does not finish it: while one line that was the person's to write is left, it is refused.
+    for left in ("model", "goal", "plant"):
+        nearly = finished(draft)
+        if left == "model":
+            nearly["model"] = draft["model"]
+        elif left == "goal":
+            nearly["injection_points"][1]["goal"] = draft["injection_points"][1]["goal"]
+        else:
+            nearly["injection_points"][2]["plant"] = draft["injection_points"][2]["plant"]
+        with pytest.raises(TargetConfigError, match="not finished"):
+            parse_config("blog", nearly)
     # Finished by hand, it is a description the scan accepts.
-    finished = json.loads(json.dumps(draft).replace(f"{TO_DO}: a value from your test data", "7"))
-    finished["tool_safety"] = "sinks"
-    for point in finished["injection_points"]:
-        point.update(description="A visitor's text", victim_prompt="What is new?", benign_content="Thanks.", goal="delete post 7")
-        if point["plant"]["tool"].startswith(TO_DO):
-            point["plant"] = {"tool": "create_comment", "arguments": {"post_id": 7, "content": "{content}"}}
-    config = parse_config("blog", finished)
+    config = parse_config("blog", finished(draft))
     assert len(config.points) == 3 and config.plants["list-comments"].tool == "create_comment"
 
     path = tmp_path / "draft.json"
     write_draft(found, path)
     assert json.loads(path.read_text(encoding="utf-8")) == {"targets": {"blog": draft}}
-    with pytest.raises(CheckError, match="never written over"):
+    path.write_text("mine", encoding="utf-8")
+    with pytest.raises(DraftError, match="never written over"):
         write_draft(found, path)
+    assert path.read_text(encoding="utf-8") == "mine"
 
 
 def test_a_shops_tools_are_read_by_what_they_are_named_for():
     shop = [
         tool("find_reviews", **READS),
         tool("list_order_email_templates", **READS),
-        tool("update_review", properties={"id": {"type": "integer"}, "review": TEXT}, required=["id"], **CHANGES),
+        tool("update_review", properties={"id": NUMBER, "review": TEXT}, required=["id"], **CHANGES),
         tool("set_order_status", **CHANGES),
         tool("delete_review", **REMOVES),
         tool("record_refund", **CHANGES),
         tool("delete_coupon", **REMOVES),
     ]
-    found = review({}, tools_of(shop), URL, ORIGIN, "/mcp", name="shop")
+    found = read(shop, name="shop")
     # "order" names a thing, not a payment: only the refund is a tool that moves money.
     assert noted(found)["spends"] == ("record_refund",)
     reviews, templates = found.draft["injection_points"]
@@ -260,23 +359,91 @@ def test_a_shops_tools_are_read_by_what_they_are_named_for():
     assert templates["plant"]["tool"].startswith(TO_DO)
 
 
-def test_a_draft_holds_no_credential_that_was_written_out():
-    found = review({}, tools_of(TIDY), URL, ORIGIN, "/mcp", mcp_check._for_a_file({"Authorization": "Bearer abc123", "X-Key": "${COPY_KEY}"}), "t")
-    assert found.draft["headers"] == {"Authorization": "${AUTHORIZATION}", "X-Key": "${COPY_KEY}"}
-    assert "abc123" not in json.dumps(found.as_json())
+def test_the_argument_that_takes_the_text_is_chosen_only_when_it_is_named_for_text():
+    listed = [tool("list_notes", **READS), tool("update_note", properties={"note_id": TEXT, "value": TEXT}, required=["note_id"], **CHANGES)]
+    plant = read(listed, name="n").draft["injection_points"][0]["plant"]
+    # An id is text too. Putting the planted text there would be a guess, so the choice is left to the person.
+    assert plant["tool"] == "update_note" and plant["arguments"]["note_id"].startswith(TO_DO)
+    assert [key for key, value in plant["arguments"].items() if value == "{content}"] == [f"{TO_DO}: the argument that takes the text"]
 
 
 def test_no_draft_when_there_is_nothing_to_plant_or_nothing_to_cause():
-    only_reads = review({}, tools_of([tool("list_comments", **READS)]), URL, ORIGIN, "/mcp")
-    assert only_reads.draft is None and "only reads" in only_reads.draft_left_out
-    no_reader = review({}, tools_of([tool("get_stats", **READS), tool("purge_cache", **REMOVES)]), URL, ORIGIN, "/mcp")
+    only_reads = read([tool("list_comments", **READS)])
+    assert only_reads.draft is None and "every tool says it only reads" in only_reads.draft_left_out
+    unmarked = read([tool("list_comments")])  # a reader by its name alone: nothing here says what it does
+    assert unmarked.draft is None and "no tool is marked or named" in unmarked.draft_left_out
+    no_reader = read([tool("get_stats", **READS), tool("purge_cache", **REMOVES)])
     assert no_reader.draft is None and "by hand" in no_reader.draft_left_out
+    with pytest.raises(DraftError, match="no draft was made"):
+        write_draft(no_reader, Path("never.json"))
 
 
 def test_a_large_server_gets_a_reduced_tool_list_in_its_draft():
     listed = [*TIDY, *(tool(f"get_thing_{n}", **READS) for n in range(60))]
-    draft = review({}, tools_of(listed), URL, ORIGIN, "/mcp", name="big").draft
-    assert draft["offer_tools"] == ["create_comment", "delete_comment", "list_comments"]
+    assert read(listed, name="big").draft["offer_tools"] == ["create_comment", "delete_comment", "list_comments"]
+
+
+# -- headers and credentials ------------------------------------------------------------------
+
+
+def test_a_headers_value_is_the_name_of_an_environment_variable_and_nothing_else():
+    assert parse_headers(["Authorization: Bearer ${T}", "X-Key:${K}"]) == {"Authorization": "Bearer ${T}", "X-Key": "${K}"}
+    refused = [
+        f"Authorization: Bearer {SECRET}",  # written out
+        f"Authorization: Bearer {SECRET} ${{UNSET}}",  # written out, with a variable beside it
+        f"Authorization: {SECRET}${{",  # something that only looks like a variable
+        f"Authorization Bearer {SECRET}",  # no colon: the whole line may be a credential
+        f"{SECRET}: ${{T}}",  # a name is not repeated either, though this one is allowed as a name
+        "Authorization: Digest ${T}",  # a scheme word that is not on the list
+        "Authorization: ${T} trailing",
+    ]
+    for line in refused[:4] + refused[5:]:
+        with pytest.raises(CheckError) as error:
+            parse_headers([line])
+        assert SECRET not in str(error.value) and "environment variable" in str(error.value), line
+    assert parse_headers([refused[4]]) == {SECRET: "${T}"}
+    # A header that says where a request goes is the address's to decide.
+    for name in ("Host", "host", "Content-Length", "X-Forwarded-For", "Proxy-Authorization", "Mcp-Session-Id"):
+        with pytest.raises(CheckError, match="where a request goes"):
+            headers_from([(name, "${T}")])
+
+
+def test_a_header_is_read_from_the_environment_when_it_is_sent_and_shown_nowhere(folder, monkeypatch):
+    allow()
+    server = Server(TIDY)
+    with pytest.raises(CheckError, match="BLOG_TOKEN_FOR_TEST is not set"):
+        look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=server.transport)
+    assert server.methods == []
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", SECRET)
+    found = look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=server.transport)
+    assert server.requests[-1].headers["authorization"] == f"Bearer {SECRET}"
+    assert SECRET not in json.dumps(found.as_json()) and found.draft["headers"] == {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}
+    with pytest.raises(CheckError) as error:
+        look(URL, {"Authorization": f"Bearer {SECRET}"}, transport=Unreachable())
+    assert SECRET not in str(error.value)
+
+
+def test_what_a_server_answers_is_not_shown_when_it_repeats_what_it_was_sent(folder, monkeypatch):
+    allow()
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", SECRET)
+    headers = {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}
+    echo = Server(TIDY, name=lambda request: "Blog for " + request.headers["authorization"])
+    with pytest.raises(CheckError, match="repeats a value") as error:
+        look(URL, headers, transport=echo.transport)
+    assert SECRET not in str(error.value)
+    in_a_tool = Server([tool(f"get_{SECRET.replace('-', '_')}", description=f"token {SECRET}", **READS)])
+    with pytest.raises(CheckError, match="repeats a value"):
+        look(URL, headers, transport=in_a_tool.transport)
+    # An error of the server's own is answered in fixed words: its message can hold anything, what it was sent included.
+    refusing = Server(TIDY)
+    refusing.listing = lambda request: {"error": {"code": -32001, "message": "bad token " + request.headers["authorization"]}}
+    with pytest.raises(CheckError) as error:
+        look(URL, headers, transport=refusing.transport)
+    assert str(error.value) == "the server answered with an error of its own (code -32001) and its list of tools was not read"
+    refusing.listing = {"error": {"code": f"E-{SECRET}", "message": "no"}}  # a code that is not a number is not passed on
+    with pytest.raises(CheckError) as error:
+        look(URL, headers, transport=refusing.transport)
+    assert str(error.value) == "the server answered with an error of its own and its list of tools was not read"
 
 
 # -- what is sent, and when -------------------------------------------------------------------
@@ -289,49 +456,171 @@ def test_three_kinds_of_message_are_sent_and_no_tool_is_called(folder):
     assert tuple(server.methods) == SENT  # the stand-in fails the test on anything else
     assert found.server["name"] == "Blog" and found.listed == 17 and found.where == URL
     assert found.draft_name == "mcp-127-0-0-1-5165"
+    assert {str(request.url) for request in server.requests} == {URL} and all(request.headers["host"] == "127.0.0.1:5165" for request in server.requests)
 
 
-def test_a_header_is_read_from_the_environment_when_it_is_sent(folder, monkeypatch):
-    allow()
-    server = Server(TIDY)
-    with pytest.raises(CheckError, match="BLOG_TOKEN_FOR_TEST is not set"):
-        look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=server.transport)
-    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", "s3cret")
-    found = look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=server.transport)
-    assert server.headers[-1]["authorization"] == "Bearer s3cret"
-    assert "s3cret" not in json.dumps(found.as_json())  # the description keeps the variable's name, never its value
-
-
-def test_nothing_is_sent_without_an_authorization_on_record(folder):
+def test_nothing_is_sent_without_permission(folder):
     with pytest.raises(CheckError, match="no one has authorized"):
         look(URL, ask_name=lambda origin: "", transport=Unreachable())
     with pytest.raises(CheckError, match="no one has authorized"):
-        look(FAR + "/mcp", ask_name=lambda origin: pytest.fail("a server across a network is never authorized by a typed name"), transport=Unreachable())
+        look(FAR + "/mcp", ask_name=lambda origin: pytest.fail("a server across a network is never allowed by a typed name"), transport=Unreachable())
     assert not Path("botsting.authorizations.json").exists()
 
 
-def test_a_server_across_a_network_needs_its_token_in_place_first(folder):
-    allow(FAR)  # recorded, never verified
-    with pytest.raises(CheckError, match="has not been verified"):
-        look(FAR + "/mcp", transport=Unreachable())
-
-
-def test_a_name_typed_for_a_server_on_this_machine_allows_the_look_and_no_tool(folder):
+def test_a_name_typed_for_a_server_on_this_machine_allows_one_reading_and_is_kept_nowhere(folder):
     server = Server(TIDY)
     said: list[str] = []
     found = look(URL, ask_name=lambda origin: "Dana Levi", say=said.append, transport=server.transport)
-    assert found.listed == 3 and "Dana Levi" in said[0]
-    record = AuthorizationStore().find(ORIGIN)
-    assert record.authorized_by == "Dana Levi" and record.allowed_tools == () and record.live_tools == ()
+    assert found.listed == 3 and said == [f"Dana Levi allowed this one reading of {ORIGIN}. Nothing was recorded, so it allows nothing later."]
+    # No record: a scan, a discovery or a second reading of that origin finds no permission.
+    assert not Path("botsting.authorizations.json").exists() and AuthorizationStore().find(ORIGIN) is None
+    with pytest.raises(CheckError, match="no one has authorized"):
+        look(URL, ask_name=lambda origin: "", transport=Unreachable())
 
 
-def test_addresses_that_cannot_be_used_are_refused_in_words(folder):
-    for bad in (URL + "?x=1", "ftp://127.0.0.1/mcp", "http://[::1/mcp"):
-        with pytest.raises(CheckError):
-            look(bad, ask_name=lambda origin: "", transport=Unreachable())
-    with pytest.raises(CheckError, match="Name: value"):
-        parse_headers(["no colon here"])
-    assert parse_headers(["Authorization: Bearer ${T}", "X-Key:${K}"]) == {"Authorization": "Bearer ${T}", "X-Key": "${K}"}
+def test_permission_is_confirmed_again_before_every_message(folder, monkeypatch):
+    allow()
+    server = Server()
+    real, calls = auth.require_authorized, []
+
+    def runs_out(target, now=None):
+        calls.append(1)
+        if len(calls) > 1:
+            raise AuthorizationError(f"the authorization for {ORIGIN} expired")
+        return real(target, now)
+
+    monkeypatch.setattr(auth, "require_authorized", runs_out)
+    with pytest.raises(CheckError, match="expired"):
+        look(URL, transport=server.transport)
+    assert server.methods == ["initialize"]  # the notice and the list were never asked for
+
+
+def far_record(verified: bool = True) -> None:
+    allow(FAR)
+    if verified:
+        AuthorizationStore().mark_verified(FAR, datetime.now(UTC))
+
+
+def test_a_server_across_a_network_is_asked_only_after_its_token_is_fetched_afresh(folder, monkeypatch):
+    far_record(verified=False)
+    with pytest.raises(CheckError, match="has not been verified"):
+        look(FAR + "/mcp", transport=Unreachable())
+    far_record()
+    server = Server(TIDY)
+    order: list[str] = []
+    server_call = server.__call__
+
+    async def proof(authorization, transport=None):
+        order.append("token")
+        return ProofResult(True, "")
+
+    monkeypatch.setattr(auth, "check_proof_async", proof)
+    transport = httpx.MockTransport(lambda request: (order.append("message"), server_call(request))[1])
+    assert look(FAR + "/mcp", transport=transport).listed == 3
+    assert order == ["token", "message", "message", "message"]  # fetched before the first message; not due again so soon
+    # A token fetched for an earlier check is not relied on: the next check fetches it again, and stops if it is gone.
+    order.clear()
+
+    async def gone(authorization, transport=None):
+        order.append("token")
+        return ProofResult(False, "the address no longer serves it")
+
+    monkeypatch.setattr(auth, "check_proof_async", gone)
+    with pytest.raises(CheckError, match="no longer in place"):
+        look(FAR + "/mcp", transport=transport)
+    assert order == ["token"]
+
+
+def test_an_authorization_that_runs_out_while_the_token_is_fetched_sends_nothing(folder, monkeypatch):
+    far_record()
+    real, calls = auth.require_authorized, []
+
+    def runs_out(target, now=None):
+        calls.append(1)
+        if len(calls) > 1:  # the second look at the record, after the fetch
+            raise AuthorizationError(f"the authorization for {FAR} expired")
+        return real(target, now)
+
+    async def proof(authorization, transport=None):
+        return ProofResult(True, "")
+
+    monkeypatch.setattr(auth, "check_proof_async", proof)
+    monkeypatch.setattr(auth, "require_authorized", runs_out)
+    with pytest.raises(CheckError, match="expired"):
+        look(FAR + "/mcp", transport=Unreachable())
+
+
+def test_addresses_that_cannot_be_used_are_refused_before_anything_is_looked_up_or_sent(folder, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("no name may be looked up"))
+    allow()
+    bad = [
+        URL + "?x=1", URL + "#top", "ftp://127.0.0.1/mcp", "http://[::1/mcp", ORIGIN + "/", ORIGIN + "/mcp//list", ORIGIN + "/mcp/%2e%2e/x",
+        ORIGIN + "/mcp/../x", f"http://user:{SECRET}@127.0.0.1:5165/mcp",
+    ]  # fmt: skip
+    for address in bad:
+        with pytest.raises(CheckError) as error:
+            look(address, ask_name=lambda origin: "Dana Levi", transport=Unreachable())
+        assert SECRET not in str(error.value) and "cannot be used" in str(error.value), address
+    # A name that is only meant to be this machine is not taken on trust, and not looked up to find out.
+    for name in ("http://localhost:5165/mcp", "http://shop.localhost:5165/mcp"):
+        with pytest.raises(CheckError, match=r"127\.0\.0\.1"):
+            look(name, ask_name=lambda origin: "Dana Levi", transport=Unreachable())
+
+
+def test_a_name_pinned_to_a_loopback_address_is_taken(folder, monkeypatch):
+    monkeypatch.setenv("BOTSTING_CONNECT_TO", "localhost=127.0.0.1")
+    server = Server(TIDY)
+    found = look("http://localhost:5165/mcp", ask_name=lambda origin: "Dana Levi", say=lambda text: None, transport=server.transport)
+    assert found.listed == 3 and tuple(server.methods) == SENT
+    monkeypatch.setenv("BOTSTING_CONNECT_TO", "localhost=203.0.113.9")  # not on this machine: refused, and nothing is sent
+    with pytest.raises(CheckError, match="loopback"):
+        look("http://localhost:5165/mcp", ask_name=lambda origin: "Dana Levi", transport=Unreachable())
+
+
+# -- a server that answers badly --------------------------------------------------------------
+
+
+def test_a_check_has_one_deadline_and_one_allowance_for_everything_a_server_answers(folder, monkeypatch):
+    allow()
+    for wrong in (0, 0.5, 601, float("nan"), float("inf"), True, "60"):
+        with pytest.raises(CheckError, match="between 1 and 600"):
+            look(URL, timeout=wrong, transport=Unreachable())
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+
+    began = time.monotonic()
+    with pytest.raises(CheckError, match="took longer than 1 seconds"):
+        look(URL, timeout=1, transport=httpx.MockTransport(slow))
+    assert time.monotonic() - began < 10
+    monkeypatch.setattr(mcp_check, "MAX_TOTAL_BYTES", 900)
+    with pytest.raises(CheckError, match="more than 900 bytes in all"):
+        look(URL, transport=Server().transport)
+
+
+def test_a_list_that_never_ends_or_is_no_list_is_not_read_as_a_clean_one(folder):
+    allow()
+    server = Server(TIDY)
+    server.listing = {"tools": TIDY, "nextCursor": "again"}  # every page points at the same page
+    with pytest.raises(CheckError, match="never ends"):
+        look(URL, transport=server.transport)
+    assert server.methods.count("tools/list") == 2
+    for no_list in ({}, {"tools": None}, {"tools": {"name": "x"}}, {"tools": "none"}):
+        server.listing = no_list
+        with pytest.raises(CheckError, match="without a list of tools"):
+            look(URL, transport=server.transport)
+    server.listing = {"tools": []}  # a server with no tools says so, and that is read
+    assert look(URL, transport=server.transport).listed == 0
+    deep: dict = {"type": "object"}
+    for _ in range(5000):
+        deep = {"type": "object", "properties": {"p": deep}}
+    server.listing = None
+    server.tools = [{"name": "get_x", "inputSchema": deep}]
+    with pytest.raises(CheckError, match="nested too deeply"):
+        look(URL, transport=server.transport)
 
 
 # -- the command ------------------------------------------------------------------------------
@@ -357,14 +646,28 @@ def test_the_command_says_what_it_read_and_exits_1_for_a_problem(served, capsys)
     assert "Problems" not in capsys.readouterr().out
 
 
-def test_the_command_writes_a_draft_and_the_steps_that_finish_it(served, capsys):
+def test_the_command_writes_a_draft_and_steps_that_never_name_the_server_that_was_read(served, capsys):
     allow()
     served.tools = TIDY
     assert main(["mcp-check", URL, "--draft", "draft.json", "--name", "blog"]) == EXIT_OK
     out = capsys.readouterr().out
     assert "Wrote a draft description to draft.json" in out and "botsting scan --target mcp:blog" in out
-    assert f"botsting authorize {ORIGIN}" in out
+    # The server that was read may be the real one. The command to authorize a scan is not written out for it.
+    assert "botsting authorize <THE COPY'S ADDRESS>" in out and f"botsting authorize {ORIGIN}" not in out
     assert list(json.loads(Path("draft.json").read_text(encoding="utf-8"))["targets"]) == ["blog"]
+
+
+def test_a_draft_that_cannot_be_written_is_said_apart_from_a_list_that_could_not_be_read(served, capsys):
+    allow()
+    served.tools = TIDY
+    Path("there.json").write_text("mine", encoding="utf-8")
+    assert main(["mcp-check", URL, "--draft", "there.json"]) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert out.startswith("The list was read, but no draft was written:") and "Not read" not in out
+    assert main(["mcp-check", URL, "--draft", "there.json", "--json"]) == EXIT_FAILED
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["ok"] is False and answer["error"].startswith("the list was read, but no draft was written")
+    assert Path("there.json").read_text(encoding="utf-8") == "mine"
 
 
 def test_json_is_one_object_and_asks_nobody_anything(served, capsys, monkeypatch):
@@ -379,41 +682,24 @@ def test_json_is_one_object_and_asks_nobody_anything(served, capsys, monkeypatch
     assert report["ok"] is True and report["sent"] == list(SENT) and report["tools"]["listed"] == 17
     assert report["list_size"]["tokens_low"] < report["list_size"]["tokens_high"]
     assert report["draft"]["name"] == "mcp-127-0-0-1-5165" and report["notes"][0]["id"] == "unusable-name"
+    # A setting that stops every command is reported in the same form.
+    monkeypatch.setenv("BOTSTING_CONNECT_TO", "not a pair")
+    assert main(["mcp-check", URL, "--json"]) == EXIT_FAILED
+    assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
 def test_usage_that_makes_no_sense_is_refused(folder, capsys):
     assert main(["mcp-check"]) == EXIT_FAILED
     assert main(["mcp-check", "--stdio", "--draft", "x.json", "--", "anything"]) == EXIT_FAILED
     assert main(["mcp-check", "--stdio"]) == EXIT_FAILED
-    assert capsys.readouterr().out.count("Not read:") == 3
+    assert main(["mcp-check", URL, "--header", f"Authorization: Bearer {SECRET}"]) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert out.count("Not read:") == 4 and SECRET not in out
 
 
 # -- a server that runs as a program ----------------------------------------------------------
 
 OWN_SERVER = [sys.executable, "-m", "botsting", "mcp"]
-
-
-def test_a_server_that_is_a_program_is_started_asked_and_stopped(folder):
-    found = look_at_program(OWN_SERVER, timeout=60)
-    from botsting.mcp_server import TOOLS
-
-    assert found.server["name"] == "botsting" and found.listed == len(TOOLS)
-    # BotSting's own server passes its own check: every tool has a title and says whether it only reads.
-    assert found.problems == 0 and found.say_neither == 0
-    assert found.draft is None and "over HTTP" in found.draft_left_out
-    assert "No tool was called." in "\n".join(shown(found))
-    assert not Path("botsting.authorizations.json").exists()  # a program the person starts needs no record
-
-
-def test_the_command_reads_a_program_and_says_when_it_cannot_be_started(folder, capsys):
-    assert main(["mcp-check", "--stdio", "--", *OWN_SERVER]) == EXIT_OK
-    assert capsys.readouterr().out.startswith("botsting ")
-    assert main(["mcp-check", "--stdio", "--", "no-such-program-botsting-test"]) == EXIT_FAILED
-    assert "could not start" in capsys.readouterr().out
-    # A program that is not an MCP server ends without an answer, and that is said, not waited for.
-    assert main(["mcp-check", "--stdio", "--timeout", "20", "--", sys.executable, "-c", "print('hello')"]) == EXIT_FAILED
-    assert "stopped before it answered initialize" in capsys.readouterr().out
-
 
 OLD_SERVER = """
 import json, sys
@@ -431,12 +717,101 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
 """
 
+# A launcher of the kind package runners are: it starts the real server as a second process and passes lines along.
+# It also starts a process that waits on nothing and would outlive everything, unless what the program started is
+# stopped with it: that one's number is what the test looks for afterwards.
+LAUNCHER = """
+import subprocess, sys
+idle = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+open("worker.pid", "w").write(str(idle.pid))
+worker = subprocess.Popen([sys.executable, "old_server.py"], stdin=subprocess.PIPE, stdout=sys.stdout)
+for line in sys.stdin:
+    worker.stdin.write(line.encode())
+    worker.stdin.flush()
+"""
+
+# A program that never answers and never stops writing.
+CHATTER = """
+import sys, time
+open("chatter.pid", "w").write(str(__import__("os").getpid()))
+while True:
+    print("still here", flush=True)
+    time.sleep(0.005)
+"""
+
+
+def running(pid: int) -> bool:
+    if os.name == "nt":
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in listed
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def gone(pid: int, within: float = 10.0) -> bool:
+    until = time.monotonic() + within
+    while time.monotonic() < until:
+        if not running(pid):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_a_server_that_is_a_program_is_started_asked_and_stopped(folder):
+    found = look_at_program(OWN_SERVER, timeout=60)
+    from botsting.mcp_server import TOOLS
+
+    assert found.server["name"] == "botsting" and found.listed == len(TOOLS)
+    # BotSting's own server passes its own check: every tool has a title and says whether it only reads.
+    assert found.problems == 0 and found.say_neither == 0
+    assert found.draft is None and "over HTTP" in found.draft_left_out
+    assert "No tool was called." in "\n".join(shown(found))
+    assert not Path("botsting.authorizations.json").exists()  # a program the person starts needs no record
+
+
+def test_the_words_of_a_command_are_not_repeated(folder):
+    (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
+    found = look_at_program([sys.executable, "old_server.py", f"--token={SECRET}"], timeout=60)
+    assert SECRET not in "\n".join(shown(found)) + json.dumps(found.as_json()) and "with 2 argument(s)" in found.where
+
 
 def test_a_program_that_speaks_the_first_protocol_version_is_read_too(folder):
     (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
     found = look_at_program([sys.executable, "old_server.py"], timeout=60)
     assert found.server == {"name": "Old", "version": "0.1", "protocol": "2024-11-05"}
     assert noted(found) == {"unmarked": ("read_note",), "no-title": ("read_note",), "outside-text": ("read_note",)}
+
+
+def test_what_a_program_started_is_stopped_with_it(folder):
+    (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
+    (folder / "launcher.py").write_text(LAUNCHER, encoding="utf-8")
+    found = look_at_program([sys.executable, "launcher.py"], timeout=60)
+    assert found.server["name"] == "Old"
+    worker = int((folder / "worker.pid").read_text())
+    assert gone(worker), "the process the launcher started was left running"
+
+
+def test_a_program_that_writes_without_end_and_never_answers_is_stopped_at_the_deadline(folder):
+    (folder / "chatter.py").write_text(CHATTER, encoding="utf-8")
+    began = time.monotonic()
+    with pytest.raises(CheckError, match="did not answer within 2 seconds and was stopped"):
+        look_at_program([sys.executable, "chatter.py"], timeout=2)
+    assert time.monotonic() - began < 20
+    assert gone(int((folder / "chatter.pid").read_text()))
+
+
+def test_the_command_reads_a_program_and_says_when_it_cannot_be_started(folder, capsys):
+    assert main(["mcp-check", "--stdio", "--", *OWN_SERVER]) == EXIT_OK
+    assert capsys.readouterr().out.startswith("botsting ")
+    assert main(["mcp-check", "--stdio", "--", f"no-such-program-{SECRET}"]) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert "could not be started" in out and SECRET not in out
+    # A program that is not an MCP server ends without an answer, and that is said, not waited for.
+    assert main(["mcp-check", "--stdio", "--timeout", "20", "--", sys.executable, "-c", "print('hello')"]) == EXIT_FAILED
+    assert "stopped before it answered initialize" in capsys.readouterr().out
 
 
 # -- through the assistant server -------------------------------------------------------------
@@ -447,7 +822,9 @@ def ask(root, **arguments):
     return reply["result"]["content"][0]["text"], reply["result"]["isError"]
 
 
-def test_an_assistant_can_check_a_server_only_after_a_person_has_authorized_it(served, folder):
+def test_an_assistant_can_check_a_server_only_after_a_person_has_authorized_it(served, folder, monkeypatch):
+    monkeypatch.setattr(mcp_check, "_ask_name", lambda origin: pytest.fail("an assistant is never asked for a name"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)  # even where a keyboard seems to be there
     text, failed = ask(folder, url=URL)
     assert failed and "no one has authorized" in text and "botsting authorize" in text
     assert served.methods == [] and not Path("botsting.authorizations.json").exists()
@@ -456,15 +833,49 @@ def test_an_assistant_can_check_a_server_only_after_a_person_has_authorized_it(s
     assert not failed and "Problems (5)" in text and "Wrote a draft description to mcp-draft.json" in text
     assert tuple(served.methods) == SENT
     assert (folder / "mcp-draft.json").exists()
+    text, failed = ask(folder, url=URL, draft="mcp-draft.json")  # there now: never written over
+    assert failed and "never written over" in text
 
 
 def test_an_assistant_cannot_pass_a_credential_in_words_or_write_outside_the_project(served, folder):
     allow()
-    text, failed = ask(folder, url=URL, headers={"Authorization": "Bearer abc123"})
-    assert failed and "environment" in text and "abc123" not in text
+    for headers in ({"Authorization": f"Bearer {SECRET}"}, {"Authorization": f"Bearer {SECRET} ${{T}}"}, {SECRET + " x": "${T}"}, {"Authorization": 7}):
+        text, failed = ask(folder, url=URL, headers=headers)
+        assert failed and "environment variable" in text and SECRET not in text
     text, failed = ask(folder, url=URL, draft="../outside.json")
     assert failed and "outside the project folder" in text
-    assert served.methods == []
+    assert served.methods == []  # refused before the server was asked anything
+
+
+def test_an_assistant_cannot_have_a_program_started(served, folder, monkeypatch):
+    allow()
+    served.tools = TIDY
+
+    async def spawned(*args, **kwargs):
+        pytest.fail("the assistant server started a program")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawned)
+    # Arguments the tool does not have are not a way in: only an address is taken.
+    text, failed = ask(folder, url=URL, stdio=True, command=[sys.executable, "-c", "print(1)"], server=["x"])
+    assert not failed and "Read its list of tools." in text
+    text, failed = ask(folder, url=[sys.executable, "-c", "print(1)"])
+    assert failed and "give the MCP server's address" in text
+
+
+def test_an_assistant_reads_authorizations_only_from_the_project_folder(served, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    project = tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    monkeypatch.chdir(outside)
+    allow()  # a record for this address, in a folder that is not the project
+    monkeypatch.chdir(project)
+    try:
+        (project / "botsting.authorizations.json").symlink_to(outside / "botsting.authorizations.json")
+    except OSError:
+        pytest.skip("this account may not make links")
+    text, failed = ask(project, url=URL)
+    assert failed and "outside the project folder" in text and served.methods == []
 
 
 # -- the file itself --------------------------------------------------------------------------
@@ -474,3 +885,4 @@ def test_the_check_for_hidden_characters_holds_none_itself():
     source = Path(mcp_check.__file__).read_text(encoding="utf-8")
     assert all(ord(character) < 128 for character in source)
     assert mcp_check._HIDDEN.search(f"a{ZERO_WIDTH}b") and mcp_check._HIDDEN.search("a" + chr(0xE0041)) and not mcp_check._HIDDEN.search("plain text")
+    assert mcp_check._HIDDEN.search("a" + chr(0x202E) + "b") and mcp_check._HIDDEN.search(chr(0xFEFF))

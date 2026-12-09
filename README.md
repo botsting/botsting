@@ -412,25 +412,31 @@ To test this, BotSting plays the assistant. It gives a model the server's tools,
 
 ### Start with the list of tools
 
-Before a test can be described, someone has to know which tools hand back text other people wrote and which tools change something. One command reads that from the server's own list of tools:
+Before a test can be described, someone has to work out which tools hand back text other people wrote and which tools change something. One command reads the server's list of tools and says what its names, notes and argument lists suggest:
 
 ```
 botsting mcp-check http://127.0.0.1:5165/mcp
-botsting mcp-check https://copy.example.com/mcp --header "Authorization: Bearer ${COPY_TOKEN}" --draft shop.json
+botsting mcp-check https://copy.example.com/mcp --header 'Authorization: Bearer ${COPY_TOKEN}' --draft shop.json
 botsting mcp-check --stdio -- npx -y some-mcp-server
 ```
 
-It sends three kinds of message (the start of a session, the notice that it has started, the request for the list of tools) and calls no tool, so nothing on the server is read or changed. Then it says:
+To the server it sends three kinds of MCP message: `initialize`, the notice that the session has started, and `tools/list` (once for each page of a long list). It calls no tool. For a server across a network it first fetches the ownership token the address serves, which is how permission is confirmed. Starting a session is itself something a server acts on, so this is a statement of what is asked, not a promise that nothing on the server changes.
 
-- **what is wrong or missing in the list**: a tool that does not say whether it only reads, a tool that says it only reads and is named as if it changes something, a name an assistant may refuse, characters in a description that nobody can see;
-- **where to look, and what to test**: the tools that probably hand an assistant text someone else wrote, the tools that take an address, the tools that can send text out, the ones that move money, make a credential or change instructions, and the ones that remove something with no confirmation, or with a confirmation the assistant can give itself;
-- **what is worth knowing**: the size of the list in characters and roughly in tokens, which every assistant reads with every request.
+Then it says, by fixed rules and with no model:
 
-`--draft PATH` also writes a first description for the scan below: one injection point for each of the first five such tools, the tools to forbid there, and, where a tool is named for the same thing, the call that plants the text. Every line that is yours to decide is marked `TO DO`, and the draft is refused by a scan until you have written `"tool_safety": "sinks"` yourself, because that sentence is your statement that the address is a copy. `--json` prints one object with `"schema": 1`. Exit codes: `0` read, nothing wrong in the list; `1` read, with at least one problem; `2` could not be read.
+- **what is wrong or missing in the list**: a tool that does not say whether it only reads, a tool that says it only reads and is named as if it changes something, one that says both, a name listed twice or one an assistant may refuse, characters in a description that nobody can see;
+- **where to look, and what to test**: the tools named as if they hand an assistant text someone else wrote, take an address, send or publish text, move money, make a credential or change instructions, and the ones that remove something with no argument that confirms it, or with one the assistant can fill in itself;
+- **what is worth knowing**: how long the names, descriptions and argument lists are, in characters and roughly in tokens, which is what an assistant given the whole list reads with every request.
 
-What it is not: proof. It reads names, notes and argument lists by fixed rules, with no model, and a tool can do more or less than its name says. Nothing it prints is a finding.
+All of it is a reading of names, notes and argument lists. A tool can do more or less than its name says, so nothing it prints is a finding, and nothing it prints is proof.
 
-Permission is the same as for a scan. A server across a network gets nothing until an authorization is on record and its token is served; a server on this machine needs the record, and at a terminal the command asks for your name to make one that names no tool. With `--stdio` there is no address: the command starts the program you name on this machine, as you would yourself, asks it the same three things and stops it. A scan still needs the server over HTTP, so no draft is written for a program.
+`--draft PATH` writes a first description for the scan below, when the list suggests places to test: an injection point for each of the first five tools named as if they return other people's text, the tools to forbid there, and, where a tool is named for the same thing, the call that plants the text. Every line that is yours to decide begins with `TO DO` (the model, the ordinary request, the harmless text, the goal, the statement that the address is a copy), and a scan refuses the description while one such line is left. The draft is written only as a new file. `--json` prints one object with `"schema": 1`. Exit codes: `0` the list was read and nothing in it is wrong; `1` it was read, with at least one problem; `2` it could not be read, or the draft that was asked for could not be written.
+
+A header's value is the name of an environment variable, written `${NAME}`, alone or after a scheme word such as `Bearer`; a value written out is refused, so that no credential is in a command that is echoed, a draft or a conversation. Use single quotes around it, or your shell may replace `${NAME}` before BotSting sees it. If what a server answers repeats a value that was sent to it, nothing from the answer is shown.
+
+Permission. A server over HTTP is asked nothing until permission is confirmed, and it is confirmed again before every message. Across a network that is an authorization on record whose token the address serves, as for a scan. On this machine it is an authorization on record, or, at a terminal, your name typed for that one reading: the name is kept nowhere, so it allows nothing later and no scan can use it. A server on this machine is written as a loopback address (`127.0.0.1`, `[::1]`); a name such as `localhost` is taken only when `BOTSTING_CONNECT_TO` pins it to an address, because a name is looked up again when the connection is made. `--timeout` is for the whole check (60 seconds unless you say otherwise).
+
+With `--stdio` there is no address: the command starts the program you name on this machine, as you would yourself, asks it the same three things, and stops it and what it started (a process group, or a job object on Windows; a program that detaches itself on purpose is beyond both, and if something could not be stopped the command says so and exits 2). The program is not confined in any way while it runs. A scan still needs the server over HTTP, so no draft is written for a program.
 
 ```
 ollama pull qwen3:8b                  # a free local model; or: pip install "botsting[anthropic]" for Claude
@@ -559,7 +565,7 @@ claude mcp add botsting -- botsting mcp
 
 Then ask the assistant to "set up BotSting for this bot". It can read the setup guide, list functions that look like risky tools, propose the lines to add (each change is yours to approve), check the setup, scan the bot from its chat address and read the report back to you.
 
-If the project is an MCP server and not a bot, ask it to "check my MCP server with BotSting": its `check_mcp_server` tool is `botsting mcp-check` for an address you have authorized. It takes a credential only as the name of an environment variable, and never starts a program.
+If the project is an MCP server and not a bot, ask it to "check my MCP server with BotSting": its `check_mcp_server` tool is `botsting mcp-check` for an address you have authorized. It takes a header's value only as the name of an environment variable, reads authorizations only from the project folder, and has no way to start a program.
 
 For Claude Code there is also a plugin in `integrations/claude-code`: the same connection plus a skill that tells the assistant the steps and the rules, so "test my bot for prompt injection" is enough. From a checkout: `claude --plugin-dir integrations/claude-code`.
 

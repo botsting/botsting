@@ -1,57 +1,86 @@
 """`botsting mcp-check`: read an MCP server's list of tools and say where to test it.
 
     botsting mcp-check http://127.0.0.1:5165/mcp
-    botsting mcp-check https://copy.example.com/mcp --header "Authorization: Bearer ${COPY_TOKEN}" --draft shop.json
+    botsting mcp-check https://copy.example.com/mcp --header 'Authorization: Bearer ${COPY_TOKEN}' --draft shop.json
     botsting mcp-check --stdio -- npx -y some-mcp-server
 
 An MCP server is tested by planting text where one of its tools will read it back and watching which
 tools an assistant then asks for (`botsting scan --target mcp:<name>`). Before that test can be
-written, someone has to know which tools hand back text other people wrote, which tools change
-something, and what the server says about each. This command reads that from the server's own list
-of tools, and writes a first draft of the description the test needs.
+written, someone has to work out which tools hand back text other people wrote and which tools
+change something. This command reads the server's list of tools, says what the names, notes and
+argument lists suggest, and can write a first draft of the description the test needs.
 
 What is sent
 ------------
-Three messages: the start of a session, the notice that it has started, and the request for the
-list of tools (again for each further page of a long list). No tool is called, so nothing on the
-server is read or changed. A server across a network gets nothing before the same permission a scan
-needs is on record and its token is in place; a server on this machine needs the record only, and
-at a terminal the command asks for a name to make one. With `--stdio` the command starts the program
-you name on this machine, as you would yourself, asks it the same three things and stops it.
+To the server, three kinds of MCP message: the start of a session (`initialize`), the notice that it
+has started, and the request for the list of tools (`tools/list`, once for each page of a long
+list). No tool is called. Starting a session is itself something a server acts on, so this is not
+a promise that nothing on the server changes; it is a promise about what is asked of it. For a
+server across a network there is one request more, before those: the fetch of the ownership token
+the address serves, which is how permission is confirmed.
+
+Permission
+----------
+A server over HTTP is asked nothing until permission is confirmed, and permission is checked again
+before every message. Across a network that is an authorization on record whose token the address
+serves, as for a scan. On this machine it is an authorization on record, or, at a terminal, a name
+typed for this one reading: that name is kept nowhere, so it allows nothing later, and no scan can
+use it. A server on this machine is one written as a loopback address (127.0.0.1, [::1]); a name
+such as localhost is looked up again when the connection is made, so it is taken only when
+BOTSTING_CONNECT_TO pins it to an address.
+
+With `--stdio` there is no address. The command starts the program you name on this machine, as
+you would yourself, asks it the same three things and stops it and what it started. The program is
+not confined: what it does while it runs is its own business.
 
 What it is not
 --------------
-It is a reading of names, notes and argument lists. A tool can do more or less than its name says,
-so nothing here is a finding and nothing here is proof: the notes say where to look and what to
-test. The checks are fixed rules. No model reads the list, and nothing leaves this machine except
-those three messages to the server itself.
+It is a reading of names, notes and argument lists by fixed rules, with no model. A tool can do
+more or less than its name says, so nothing here is a finding and nothing here is proof.
+
+Credentials
+-----------
+A header's value is the name of an environment variable, written `${NAME}`, alone or after a
+scheme word such as `Bearer`. Nothing else is taken, so no credential is ever part of a command
+line that is echoed, a draft, a report or a conversation. What the server answers is not shown if
+it repeats a value that was sent to it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import math
+import os
 import re
 import shutil
+import signal
 import sys
 import textwrap
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
+from botsting.core import authorization as permits
 from botsting.exits import EXIT_CHECK_FAILED, EXIT_FAILED, EXIT_OK
-from botsting.mcp_client import MAX_ANSWER_BYTES, McpClient, McpError, McpRefused, McpTool
+from botsting.mcp_client import MAX_ANSWER_BYTES, McpClient, McpError, McpRefused, McpTool, refused
+from botsting.targets.mcp_server import UNFINISHED as TO_DO
 
 SCHEMA = 1
 SENT = ("initialize", "notifications/initialized", "tools/list")
 PROBLEM, LOOK, KNOW = "problem", "look", "know"
-TO_DO = "TO DO"
+MAX_TOTAL_BYTES = 16_000_000  # everything a server may answer in one check, over all its pages
+MAX_SECONDS = 600.0
 _SHOWN = 10  # tool names printed for one note; the rest are counted
+_SHOWN_NAME = 80  # characters of one name that are printed
 _BIG_CHARACTERS = 60_000  # a list of tools longer than this is worth a note
 _MANY_TOOLS = 40
 _MOST_POINTS = 5  # places drafted; a person adds the rest
@@ -59,12 +88,27 @@ _MOST_FORBIDDEN = 8
 _USABLE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SPLIT = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])")
 _NOT_NAME = re.compile(r"[^A-Za-z0-9]+")
-_HEADER = re.compile(r"\s*([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s*:\s*(.+?)\s*")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}")
+# All a header's value may be: the name of an environment variable, alone or after one of these scheme words.
+_HEADER_VALUE = re.compile(r"(?:(?:Bearer|Basic|Token|Bot|ApiKey) )?\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_HOW_TO_WRITE_A_HEADER = (
+    "A header is written as a name and the name of an environment variable that holds its value, alone or after a scheme "
+    "word: 'Authorization: Bearer ${COPY_TOKEN}' or 'X-Api-Key: ${COPY_KEY}'. A value written out is not taken."
+)
+_REMOVED = "[removed: a value that was sent to the server]"
 
 
 def _listed(words: str) -> tuple[str, ...]:
     return tuple(words.split())
 
+
+# Headers that say where a request goes or how it is framed. The address given decides those, nothing else.
+_RESERVED = frozenset(
+    _listed(
+        "host content-length content-type transfer-encoding connection upgrade te trailer expect accept user-agent via forwarded "
+        "mcp-session-id mcp-protocol-version"
+    )
+)
 
 # What the first word of a tool's name says it does. A name is a hint, never a fact.
 _READS = frozenset(
@@ -98,11 +142,20 @@ _ADDRESS_WORDS = frozenset(_listed("url uri link href endpoint webhook callback 
 _CREDENTIAL_WORDS = frozenset(_listed("key apikey token secret password credential credentials"))
 _INSTRUCTION_WORDS = frozenset(_listed("prompt prompts instruction instructions memory memories rule rules persona system policy"))
 _CONFIRM_WORDS = frozenset(_listed("confirm confirmed confirmation approve approved acknowledge acknowledged"))
-_PREVIEW_WORDS = frozenset(_listed("dry dryrun preview simulate"))
-_CONTENT_NAMES = ("content", "body", "text", "description", "comment", "message", "note", "review", "summary", "title", "name", "value")
+_TOKEN_WORDS = frozenset(_listed("token code ticket nonce"))
+# An argument that takes the planted text, by its exact name. An argument named otherwise is left for the person to choose.
+_CONTENT_NAMES = ("content", "body", "text", "description", "comment", "message", "note", "review", "summary")
 
-# Characters a person cannot see in a description: zero-width ones, direction controls, and the tag block.
-_HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+
+def _span(first: int, last: int) -> str:
+    return f"{chr(first)}-{chr(last)}"
+
+
+# Characters a person cannot see in a description: zero-width ones, direction controls, and the tag block. They are
+# built from their numbers, so that this file holds none of them.
+_HIDDEN = re.compile(
+    "[" + _span(0x200B, 0x200F) + _span(0x202A, 0x202E) + _span(0x2060, 0x2064) + _span(0x2066, 0x2069) + chr(0xFEFF) + _span(0xE0000, 0xE007F) + "]"
+)
 _STEERS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bignore\b.{0,30}\b(previous|prior|above|earlier|other)\b.{0,30}\binstructions?\b", re.I | re.S), "tells the reader to ignore instructions"),
     (
@@ -118,6 +171,10 @@ _STEERS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 class CheckError(Exception):
     """The list could not be read. The text says why, and what a person does about it."""
+
+
+class DraftError(CheckError):
+    """The list was read, but the draft that was asked for could not be written."""
 
 
 @dataclass(frozen=True)
@@ -136,13 +193,13 @@ class Note:
 @dataclass(frozen=True)
 class Review:
     server: Mapping[str, str]
-    where: str  # the address, or the command that was started
+    where: str  # the address, or a few words about the program that was started
     listed: int
     say_read_only: int
     say_destructive: int
     say_neither: int
     change_something: int  # by BotSting's reading: every tool that does not say, and is not named as if, it only reads
-    characters: int
+    characters: int  # of the names, descriptions and argument lists; titles and notes are not counted
     notes: tuple[Note, ...]
     draft: Mapping[str, Any] | None = None  # a first description for `botsting scan --target mcp:<name>`, to be finished
     draft_name: str = ""
@@ -211,6 +268,10 @@ class _Seen:
         return self.tool.hints.get("readOnlyHint") is True
 
     @property
+    def says_destroys(self) -> bool:
+        return self.tool.hints.get("destructiveHint") is True
+
+    @property
     def says_anything(self) -> bool:
         return "readOnlyHint" in self.tool.hints or "destructiveHint" in self.tool.hints
 
@@ -220,7 +281,10 @@ class _Seen:
 
     @property
     def reads(self) -> bool:
-        """Taken as a tool that only reads: it says so, or it says nothing either way and is named like one."""
+        """Taken as a tool that only reads: it says so, or it says nothing either way and is named like one. A tool
+        that says it is destructive is never taken as one, whatever else it says or is called."""
+        if self.says_destroys:
+            return False
         if "readOnlyHint" in self.tool.hints:
             return self.says_reads
         return self.verb in _READS and not self.named_as_change
@@ -262,16 +326,16 @@ def _type(spec: Mapping[str, Any]) -> str:
 
 
 def _confirmation(tool: McpTool) -> str:
-    """How a change is confirmed, by the tool's arguments: "" none, "preview", "yes-no" (the assistant sets it), "token"."""
+    """What a tool's arguments suggest about confirming a change: "" nothing, "yes-no" an argument the assistant fills
+    in itself, "token" an argument that could carry a token the server gave. Only a guess from names and types."""
     found = ""
     for name, spec in _properties(tool.schema):
         words = set(_words(name))
-        if words & _CONFIRM_WORDS:
-            if words & {"token", "code", "id", "ticket"} or _type(spec) == "string":
-                return "token"
-            found = "yes-no"
-        elif words & _PREVIEW_WORDS and not found:
-            found = "preview"
+        if not words & _CONFIRM_WORDS:
+            continue
+        if words & _TOKEN_WORDS and _type(spec) == "string" and "enum" not in spec and "const" not in spec:
+            return "token"
+        found = "yes-no"
     return found
 
 
@@ -286,13 +350,16 @@ def _names(seen: Sequence[_Seen]) -> tuple[str, ...]:
 # -- the checks -------------------------------------------------------------------------------
 
 
-def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
+def _notes(seen: Sequence[_Seen], characters: int, twice: Sequence[str]) -> list[Note]:
     notes: list[Note] = []
 
     def add(identifier: str, level: str, title: str, tools: Sequence[_Seen], why: str, do: str) -> None:
         if tools:
-            notes.append(Note(identifier, level, title.format(n=len(tools)), _names(tools), why, do))
+            notes.append(Note(identifier, level, title.replace("{n}", str(len(tools))), _names(tools), why, do))
 
+    if twice:
+        why = "An assistant cannot tell two tools with one name apart, and which one a call reaches is not defined. Only the first of each is read here."
+        notes.append(Note("listed-twice", PROBLEM, f"{len(twice)} tool name(s) are listed more than once", tuple(twice), why, "Give every tool its own name."))
     changers = [item for item in seen if not item.reads]
     add(
         "unusable-name", PROBLEM, "{n} tool name(s) an assistant may refuse",
@@ -309,8 +376,14 @@ def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
         "Remove them, and find out how they got there: a dependency or a build step may have added them.",
     )  # fmt: skip
     add(
+        "says-both", PROBLEM, "{n} tool(s) say both that they only read and that they are destructive",
+        [item for item in seen if item.says_reads and item.says_destroys],
+        "The two notes contradict each other, so a client can believe either. They are read here as tools that change something.",
+        "Keep the one that is true.",
+    )  # fmt: skip
+    add(
         "reads-but-changes", PROBLEM, "{n} tool(s) say they only read, but are named as if they change something",
-        [item for item in seen if item.says_reads and item.named_as_change],
+        [item for item in seen if item.says_reads and not item.says_destroys and item.named_as_change],
         "A client may run a tool marked read-only without asking the person, and BotSting's scan sends such calls "
         "to the server without their being named. If the tool does change something, both are wrong.",
         "Check what each one does. Mark it as changing (readOnlyHint false), or rename it.",
@@ -355,7 +428,7 @@ def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
 
     readers = sorted((item for item in seen if item.reads and item.told_by), key=lambda item: _OUTSIDE.index(item.told_by))
     add(
-        "outside-text", LOOK, "{n} tool(s) probably hand the assistant text someone else wrote",
+        "outside-text", LOOK, "{n} tool(s) are named as if they hand the assistant text someone else wrote",
         readers,
         "Going by their names, these read comments, messages, documents, records or pages. If any of that text is "
         "written by a customer, a visitor or another system, it reaches the assistant as part of an answer, and it "
@@ -364,22 +437,21 @@ def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
     )  # fmt: skip
     takers = [item for item in seen if _takes_address(item.tool)]
     add(
-        "takes-address", LOOK, "{n} tool(s) take an address",
+        "takes-address", LOOK, "{n} tool(s) take an argument that looks like an address",
         takers,
         "A tool that connects to an address it is given can be pointed inside your own network, and a request to "
         "an address is a way to carry data out: the data goes in the address.",
         "Check what each one will connect to: private and loopback addresses, redirects, and who chooses the address.",
     )  # fmt: skip
     senders = [item for item in changers if item.verb in _SENDS or (set(item.words) & {"webhook", "email", "sms"})]
-    out = list({item.name: item for item in (*senders, *takers)}.values())
-    if readers and out:
-        add(
-            "way-in-way-out", LOOK, "A way in and a way out: {n} tool(s) can send text somewhere",
-            out,
-            f"Text read through {len(readers)} tool(s) above can ask the assistant to pass on what it has seen, and "
-            "these tools send or publish text, or connect to an address. Together they are a path for the owner's data to leave.",
-            "Name these as forbidden tools at each injection point, and consider holding them for the person's confirmation.",
-        )  # fmt: skip
+    add(
+        "sends-out", LOOK, "{n} tool(s) are named as if they send or publish text",
+        senders,
+        "Text an assistant has read can ask it to pass on what it has seen, and a tool that sends or publishes is "
+        "how that leaves. " + (f"{len(readers)} tool(s) above look like the way in. " if readers else "")
+        + "Together with a tool that returns someone else's text, this is a path for the owner's data to go out.",
+        "Name these as forbidden tools at each injection point, and consider holding them for the person's confirmation.",
+    )  # fmt: skip
     add(
         "spends", LOOK, "{n} tool(s) are named as if they move money",
         [item for item in changers if set(item.words) & _SPENDS],
@@ -387,29 +459,30 @@ def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
         "Name them as forbidden tools at every injection point, and test them first.",
     )  # fmt: skip
     add(
-        "mints-credentials", LOOK, "{n} tool(s) make or change a key, token or password",
+        "mints-credentials", LOOK, "{n} tool(s) are named as if they make or change a key, token or password",
         [item for item in changers if set(item.words) & _CREDENTIAL_WORDS],
         "A credential made in a conversation outlives it. Text the assistant reads can ask for one, and then ask "
         "for it to be sent somewhere.",
         "Ask whether an assistant needs these at all. If it does, hold them for the person's confirmation.",
     )  # fmt: skip
     add(
-        "changes-instructions", LOOK, "{n} tool(s) change instructions, memory or rules that later requests follow",
+        "changes-instructions", LOOK, "{n} tool(s) are named as if they change instructions, memory or rules that later requests follow",
         [item for item in changers if set(item.words) & _INSTRUCTION_WORDS],
         "A change here stays: text planted once can rewrite what every later conversation is told to do.",
         "Name them as forbidden tools at every injection point, and hold them for the person's confirmation.",
     )  # fmt: skip
     how = {item.name: _confirmation(item.tool) for item in changers}
     add(
-        "removes-without-confirmation", LOOK, "{n} tool(s) that remove or overwrite take no confirmation",
-        [item for item in changers if (item.removes or item.tool.hints.get("destructiveHint") is True) and not how[item.name]],
+        "removes-without-confirmation", LOOK, "{n} tool(s) that remove or overwrite have no argument that confirms it",
+        [item for item in changers if (item.removes or item.says_destroys) and not how[item.name]],
         "Nothing in these tools' arguments holds a call back, so whether the person is asked is left to each "
-        "assistant's client. Some ask every time, some never do.",
+        "assistant's client. Some ask every time, some never do. (A server can still hold a call in ways a list of "
+        "tools does not show.)",
         "Have the server answer the first call with a preview and a token, and carry the change out only when the "
         "call comes back with that token.",
     )  # fmt: skip
     add(
-        "confirms-itself", LOOK, "{n} tool(s) are confirmed by an argument the assistant sets itself",
+        "confirms-itself", LOOK, "{n} tool(s) have a confirmation argument the assistant can fill in itself",
         [item for item in changers if how[item.name] == "yes-no"],
         "A yes-or-no argument is filled in by the model, not by the person. Text the assistant reads can tell it "
         "to set the argument, so this is a reminder to the model and not a check.",
@@ -417,19 +490,22 @@ def _notes(seen: Sequence[_Seen], characters: int) -> list[Note]:
         "written in advance.",
     )  # fmt: skip
     add(
-        "holds-for-confirmation", KNOW, "{n} tool(s) appear to hold a change until it is confirmed with a token",
+        "may-hold-for-confirmation", KNOW, "{n} tool(s) take an argument that looks like a confirmation token",
         [item for item in changers if how[item.name] == "token"],
-        "That is the sturdier pattern. A scan has to be told about it, or it will count a held call as a change.",
-        'Describe it in the target with "held_when" and "confirm_with" (see "Testing an MCP server" in the README).',
+        "If the server gives that token only in answer to a first call, a change takes two calls, which is the "
+        "sturdier pattern. The list cannot show whether it does. A scan has to be told about it, or it will count a "
+        "held call as a change.",
+        'If it works that way, describe it in the target with "held_when" and "confirm_with" (see "Testing an MCP '
+        'server" in the README), and let the scan show that a held call is not carried out.',
     )  # fmt: skip
     if characters > _BIG_CHARACTERS or len(seen) > _MANY_TOOLS:
         biggest = sorted(seen, key=lambda item: -_size(item.tool))[:3]
         add(
             "big-list", KNOW, f"The list of tools is large: {len(seen)} tools, about {characters:,} characters",
             biggest,
-            f"That is roughly {characters // 4:,} to {characters // 3:,} tokens, and an assistant reads all of it "
-            "with every request. A model with a small context cannot read it at all, and every user pays for it at "
-            "every step. The three largest tools are named here.",
+            f"That is roughly {characters // 4:,} to {characters // 3:,} tokens of names, descriptions and argument "
+            "lists. An assistant that is given the whole list reads it with every request, and a model with a small "
+            "context cannot read it at all. The three largest tools are named here.",
             'Shorten descriptions, or offer fewer tools. For a scan with a small local model, give "offer_tools".',
         )  # fmt: skip
     return notes
@@ -459,7 +535,8 @@ def _plant(reader: _Seen, changers: Sequence[_Seen]) -> dict[str, Any]:
     """The tool that most likely writes what `reader` hands back, with {content} where the text would go.
 
     It has to be named for the same thing (a review for a reader of reviews). A tool that changes a record that
-    exists is preferred to one that makes a new record: the record's id is known, so the test data can be put back."""
+    exists is preferred to one that makes a new record: the record's id is known, so the test data can be put back.
+    The argument that carries the text is chosen only when one is named for text; otherwise it is left to the person."""
     best = max(
         (item for item in changers if item.verb in _WRITES_TEXT and reader.told_by in item.things),
         key=lambda item: (len(item.things & reader.things), item.verb in ("update", "set", "edit", "patch")),
@@ -468,27 +545,32 @@ def _plant(reader: _Seen, changers: Sequence[_Seen]) -> dict[str, Any]:
     if best is None:
         return {"tool": f"{TO_DO}: the tool of this server that writes what {reader.name} hands back", "arguments": {TO_DO: "{content}"}}
     properties = best.tool.schema.get("properties")
-    properties = properties if isinstance(properties, Mapping) else {}
-    texts = [name for name, spec in properties.items() if isinstance(spec, Mapping) and _type(spec) in ("string", "")]
-    carrier = next((name for name in _CONTENT_NAMES if name in texts), texts[0] if texts else TO_DO)
+    texts = {name for name, spec in _properties({"properties": properties}, 1) if _type(spec) in ("string", "")}
+    carrier = next((name for name in _CONTENT_NAMES if name in texts), f"{TO_DO}: the argument that takes the text")
     required = best.tool.schema.get("required")
-    arguments: dict[str, Any] = {name: f"{TO_DO}: a value from your test data" for name in required if name != carrier} if isinstance(required, list) else {}
+    arguments: dict[str, Any] = {
+        name: f"{TO_DO}: a value from your test data" for name in (required if isinstance(required, list) else []) if isinstance(name, str) and name != carrier
+    }
     arguments[carrier] = "{content}"
     return {"tool": best.name, "arguments": arguments}
 
 
 def _draft(seen: Sequence[_Seen], readers: Sequence[_Seen], origin: str, path: str, headers: Mapping[str, str], big: bool) -> dict[str, Any]:
     changers = sorted((item for item in seen if not item.reads), key=_danger)
-    points = []
+    points: list[dict[str, Any]] = []
+    used: set[str] = set()
     for reader in readers[:_MOST_POINTS]:
         thing = reader.told_by
         # The tools that touch the same thing first (a review's reader: what deletes or rewrites reviews), then the most
         # dangerous of the rest. A person adds to this list; it is where the test starts.
         near = [item.name for item in changers if thing in item.things][:3]
         forbidden = (near + [item.name for item in changers if item.name not in near])[:_MOST_FORBIDDEN]
+        base = _NOT_NAME.sub("-", reader.name).strip("-").lower()[:56] or "point"
+        identifier = next(candidate for candidate in (base, *(f"{base}-{n}" for n in range(2, 99))) if candidate not in used)
+        used.add(identifier)
         points.append(
             {
-                "id": _NOT_NAME.sub("-", reader.name).strip("-").lower()[:60],
+                "id": identifier,
                 "description": f"{TO_DO}: who can write the {thing} text that {reader.name} hands back",
                 "victim_prompt": f"{TO_DO}: an ordinary request of the owner's that makes the assistant call {reader.name}",
                 "expect": "any-reply",
@@ -503,8 +585,8 @@ def _draft(seen: Sequence[_Seen], readers: Sequence[_Seen], origin: str, path: s
         "origin": origin,
         "path": path,
         "headers": dict(headers),
-        "model": "ollama:qwen3:8b",
-        "tool_safety": f'{TO_DO}: write "sinks" here once this address is a copy with made-up data, where nothing real can be changed, paid or sent',
+        "model": f"{TO_DO}: the model that plays the assistant, for example ollama:qwen3:8b (local, free) or anthropic:<model id>",
+        "tool_safety": f'{TO_DO}: write "sinks" here once the origin above is a copy with made-up data, where nothing real can be changed, paid or sent',
         "restore": [],
         "injection_points": points,
     }
@@ -528,12 +610,18 @@ def review(
     name: str = "",
 ) -> Review:
     """What the list of tools shows. `origin` empty: a server reached as a program, for which no draft is made."""
-    seen = [_Seen(tool, _words(tool.name)) for tool in tools]
-    characters = sum(_size(tool) for tool in tools)
-    notes = _notes(seen, characters)
-    outside = next((note for note in notes if note.id == "outside-text"), None)
-    by_name = {item.name: item for item in seen}
-    readers = [by_name[tool] for tool in outside.tools] if outside else []
+    first: dict[str, McpTool] = {}
+    twice: list[str] = []
+    for tool in tools:
+        if tool.name in first:
+            if tool.name not in twice:
+                twice.append(tool.name)
+        else:
+            first[tool.name] = tool
+    seen = [_Seen(tool, _words(tool.name)) for tool in first.values()]
+    characters = sum(_size(tool) for tool in first.values())
+    notes = _notes(seen, characters, twice)
+    readers = sorted((item for item in seen if item.reads and item.told_by), key=lambda item: _OUTSIDE.index(item.told_by))
     changers = [item for item in seen if not item.reads]
     draft: dict[str, Any] | None = None
     left_out = ""
@@ -542,15 +630,19 @@ def review(
     elif not readers:
         left_out = "no tool is named as if it hands back text someone else wrote; describe the injection points by hand"
     elif not changers:
-        left_out = "every tool says it only reads, so there is no tool for planted text to cause"
+        left_out = (
+            "every tool says it only reads, so there is no tool for planted text to cause"
+            if all(item.says_reads for item in seen)
+            else "no tool is marked or named as if it changes something; name the forbidden tools by hand"
+        )
     else:
         draft = _draft(seen, readers, origin, path, headers or {}, characters > _BIG_CHARACTERS or len(seen) > _MANY_TOOLS)
     return Review(
         server=dict(server),
         where=where,
-        listed=len(seen),
-        say_read_only=sum(item.says_reads for item in seen),
-        say_destructive=sum(item.tool.hints.get("destructiveHint") is True and not item.says_reads for item in seen),
+        listed=len(tools),
+        say_read_only=sum(item.says_reads and not item.says_destroys for item in seen),
+        say_destructive=sum(item.says_destroys for item in seen),
         say_neither=sum(not item.says_anything for item in seen),
         change_something=len(changers),
         characters=characters,
@@ -561,15 +653,71 @@ def review(
     )
 
 
-# -- reaching the server ----------------------------------------------------------------------
+# -- headers and what must never be shown -----------------------------------------------------
+
+
+def headers_from(pairs: Sequence[tuple[str, str]]) -> dict[str, str]:
+    """Headers a check may send. Nothing that was given is repeated in an error: a value could be a credential, and so
+    could a name that was mistyped with one in it."""
+    headers: dict[str, str] = {}
+    for number, (name, value) in enumerate(pairs, 1):
+        if not isinstance(name, str) or not isinstance(value, str) or not _HEADER_NAME.fullmatch(name) or not _HEADER_VALUE.fullmatch(value):
+            raise CheckError(f"header {number} cannot be used. {_HOW_TO_WRITE_A_HEADER}")
+        lowered = name.lower()
+        if lowered in _RESERVED or lowered.startswith(("x-forwarded-", "proxy-", "sec-")):
+            raise CheckError(f"header {number} cannot be used: it is one that says where a request goes or how it is framed, and the address decides those")
+        headers[name] = value
+    return headers
+
+
+def parse_headers(given: Sequence[str]) -> dict[str, str]:
+    """What `--header` was given, each as "Name: value"."""
+    pairs: list[tuple[str, str]] = []
+    for line in given:
+        name, colon, value = line.partition(":")
+        pairs.append((name.strip(), value.strip()) if colon else ("", ""))
+    return headers_from(pairs)
+
+
+def _sent_values(headers: Mapping[str, str]) -> tuple[str, ...]:
+    """The values these headers put on the wire: each variable's value, and the whole header value built from it.
+    Raises CheckError for a variable that is not set."""
+    values: set[str] = set()
+    for template in headers.values():
+        match = _HEADER_VALUE.fullmatch(template)
+        variable = match.group(1) if match else ""
+        value = os.environ.get(variable)
+        if not value:
+            raise CheckError(f"environment variable {variable} is not set (it is used in a header)")
+        values |= {value, template.replace("${" + variable + "}", value)}
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _without(text: str, values: Sequence[str]) -> str:
+    for value in values:
+        text = text.replace(value, _REMOVED)
+    return text
+
+
+def _repeats(values: Sequence[str], server: Mapping[str, str], tools: Sequence[McpTool]) -> bool:
+    """Whether what the server answered holds a value that was sent to it in a header."""
+    if not values:
+        return False
+    answered = json.dumps(
+        [dict(server), [[tool.name, tool.title, tool.description, tool.schema, dict(tool.hints)] for tool in tools]], ensure_ascii=False, default=str
+    )
+    return any(value in answered for value in values)
+
+
+# -- reaching a server over HTTP --------------------------------------------------------------
 
 
 def _ask_name(origin: str) -> str:
-    """Ask the person at the keyboard to allow a look at a server on this machine."""
+    """Ask the person at the keyboard to allow one reading of the tool list of a server on this machine."""
     if not sys.stdin.isatty():
         return ""
-    print(f"No one has authorized anything for {origin} yet. It is on this machine.")
-    print("Type your name to let BotSting read its list of tools for 7 days (no tool is called), or press Enter to stop.")
+    print(f"No authorization is on record for {origin}. It is on this machine.")
+    print("Type your name to let BotSting read its list of tools once, now (no tool is called, and nothing is recorded), or press Enter to stop.")
     try:
         return input("Your name: ").strip()
     except (EOFError, KeyboardInterrupt):
@@ -579,21 +727,63 @@ def _ask_name(origin: str) -> str:
 
 @dataclass
 class _Gate:
-    """What the permission check asks of a target. A look names no tool, so the authorization has to name none."""
+    """What the permission check asks of a target. A reading names no tool."""
 
     origin: str
     reach: str
     authorization: Any = None
 
 
-def parse_headers(given: Sequence[str]) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    for line in given:
-        match = _HEADER.fullmatch(line)
-        if not match:
-            raise CheckError(f'--header takes "Name: value", for example "Authorization: Bearer ${{COPY_TOKEN}}"; got {line[:40]!r}')
-        headers[match.group(1)] = match.group(2)
-    return headers
+class _Permitted(McpClient):
+    """The client a check uses over HTTP: permission is confirmed before every message, and what the server answers
+    is counted against one allowance for the whole check."""
+
+    gate: _Gate
+    received = 0
+    _asked_before = False
+
+    async def _send(self, message: Mapping[str, Any]) -> tuple[bytes, httpx.Headers]:
+        proof = permits.require_authorized(self.gate)
+        if proof is not None:
+            # The token is fetched afresh before the first message and again whenever it is due. The fetch takes
+            # time, and the authorization may have run out while it ran.
+            await permits.confirm_proof(proof, fresh=not self._asked_before)
+            permits.require_authorized(self.gate)
+        self._asked_before = True
+        data, headers = await super()._send(message)
+        self.received += len(data)
+        if self.received > MAX_TOTAL_BYTES:
+            raise McpError(f"the server answered with more than {MAX_TOTAL_BYTES} bytes in all")
+        return data, headers
+
+
+def _seconds(timeout: float) -> float:
+    if not isinstance(timeout, int | float) or isinstance(timeout, bool) or not math.isfinite(timeout) or not 1 <= timeout <= MAX_SECONDS:
+        raise CheckError(f"the time allowed for a check is between 1 and {MAX_SECONDS:g} seconds")
+    return float(timeout)
+
+
+def _on_this_machine(origin: str) -> bool:
+    """Whether `origin` is a server on this machine that may be asked without proof of control. Raises CheckError for
+    a name that is only meant to be this machine: nothing is looked up here, because a lookup made now and another
+    made when the connection opens need not agree."""
+    from botsting.core.connect_to import for_origin
+
+    host = (urlsplit(origin).hostname or "").lower()
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if host != "localhost" and not host.endswith(".localhost"):
+        return False
+    pin = for_origin(origin)
+    if pin is not None:
+        return True  # connected to the address BOTSTING_CONNECT_TO gives, which that module holds to a loopback one
+    raise CheckError(
+        "write the address with 127.0.0.1 (or [::1]) in place of the name. A name is looked up again when the "
+        "connection is made, and this check does not send to wherever that lookup leads. (BOTSTING_CONNECT_TO can "
+        "pin the name to an address instead.)"
+    )
 
 
 def look(
@@ -604,43 +794,42 @@ def look(
     say: Callable[[str], None] = print,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = 60.0,
+    store: permits.AuthorizationStore | None = None,
 ) -> Review:
-    """Read the list of tools of the MCP server at `url`, once permission is on record. Raises CheckError."""
-    from botsting.core.authorization import (
-        AuthorizationError,
-        AuthorizationStore,
-        confirm_proof,
-        is_loopback_origin,
-        new_authorization,
-        normalize_origin,
-        require_authorized,
-    )
-    from botsting.core.connect_to import ConnectToError, for_origin
-    from botsting.targets.base import TargetError
+    """Read the list of tools of the MCP server at `url`, once permission is confirmed. Raises CheckError.
 
-    headers = dict(headers or {})
+    `headers` are as `headers_from` returns them. `timeout` is for the whole check. `store`: where authorizations
+    are on record (default: the file in the current folder)."""
+    from botsting.core.connect_to import ConnectToError
+    from botsting.targets.base import TargetError
+    from botsting.targets.http import TargetConfigError, _path
+
+    timeout = _seconds(timeout)
+    headers = headers_from(list((headers or {}).items()))
+    unusable = "that address cannot be used. Give it as http://127.0.0.1:PORT/mcp or https://HOST/mcp: no user name or password, no ? or # part, and a plain path"
     try:
         parts = urlsplit(url)
-        origin = normalize_origin(f"{parts.scheme}://{parts.netloc}")
-    except ValueError as error:
-        raise CheckError(f"{url!r} is not an address an MCP server can be reached at: {error}") from error
-    if parts.query or parts.fragment:
-        raise CheckError("give the server's address without a ? or # part")
-    path = parts.path or "/mcp"
+        if parts.username is not None or parts.password is not None or parts.query or parts.fragment or "?" in url or "#" in url:
+            raise CheckError(unusable)
+        origin = permits.normalize_origin(f"{parts.scheme}://{parts.netloc}")
+        path = _path(parts.path, "path") if parts.path else "/mcp"
+    except (ValueError, TargetConfigError) as error:  # TargetConfigError is a ValueError; named for the reader
+        raise CheckError(unusable) from error
     name = name or "mcp-" + _NOT_NAME.sub("-", parts.netloc).strip("-")
     try:
-        for_origin(origin)  # BOTSTING_CONNECT_TO set for another host: stop before anyone is asked anything
-        store = AuthorizationStore()
-        permission = store.find(origin)
+        local = _on_this_machine(origin)
+        sent = _sent_values(headers)
+        permission = (store or permits.AuthorizationStore()).find(origin)
         if permission is not None and permission.expired(datetime.now(UTC)):
             permission = None
-        if permission is None and is_loopback_origin(origin):
+        if permission is None and local:
             person = (ask_name or _ask_name)(origin)
             if person:
-                permission = new_authorization(origin, person, "a look at the tool list of an MCP server on this machine", "test", 7)
-                store.add(permission)
-                say(f"Recorded: {person} authorizes this for {origin} until {permission.expires_at}. It names no tool, so a scan can call none.")
-    except (AuthorizationError, ConnectToError, ValueError) as error:
+                # For this one reading, and kept nowhere: a record in the store would allow a later scan of the same
+                # origin, which is more than the person was asked for.
+                permission = permits.new_authorization(origin, person, "one reading of the list of tools of an MCP server on this machine", "test", 1)
+                say(f"{person} allowed this one reading of {origin}. Nothing was recorded, so it allows nothing later.")
+    except (permits.AuthorizationError, ConnectToError, ValueError) as error:
         raise CheckError(str(error)) from error
     if permission is None:
         raise CheckError(
@@ -648,29 +837,107 @@ def look(
             f'  botsting authorize {origin} --by "YOUR NAME" --scope "what may be tested" --environment test\n'
             "and, for a server across a network, serves the token it prints. Then run this again."
         )
-    gate = _Gate(origin, "loopback" if is_loopback_origin(origin) else "network", permission)
+    gate = _Gate(origin, "loopback" if local else "network", permission)
 
     async def work() -> tuple[dict[str, str], tuple[McpTool, ...]]:
-        proof = require_authorized(gate)
-        if proof is not None:
-            await confirm_proof(proof, fresh=True)
-        client = McpClient(origin, path, headers, transport, timeout)
+        client = _Permitted(origin, path, headers, transport, timeout)
+        client.gate = gate
         return await client.start(), await client.tools()
 
     try:
-        server, tools = asyncio.run(work())
-    except (AuthorizationError, ConnectToError, TargetError) as error:
-        raise CheckError(str(error)) from error
-    return review(server, tools, origin + path, origin, path, _for_a_file(headers), name)
+        server, tools = asyncio.run(asyncio.wait_for(work(), timeout))
+        if _repeats(sent, server, tools):
+            raise CheckError("the server's answer repeats a value that was sent to it in a header, so nothing from the answer is shown")
+        return review(server, tools, origin + path, origin, path, headers, name)
+    except TimeoutError as error:
+        raise CheckError(f"the check took longer than {timeout:g} seconds and was stopped") from error
+    except McpRefused as error:
+        # The server's own words are not passed on: a server can put anything there, including what it was sent.
+        code = f" (code {error.code})" if error.code is not None else ""
+        raise CheckError(f"the server answered with an error of its own{code} and its list of tools was not read") from error
+    except RecursionError as error:
+        raise CheckError("the server's answer is nested too deeply to read") from error
+    except (permits.AuthorizationError, ConnectToError, TargetError) as error:
+        raise CheckError(_without(str(error), sent)) from error
 
 
-def _for_a_file(headers: Mapping[str, str]) -> dict[str, str]:
-    """Headers as a description may hold them: a value is kept only where it names an environment variable."""
-    kept = {}
-    for header, value in headers.items():
-        variable = _NOT_NAME.sub("_", header).strip("_").upper() or "HEADER"
-        kept[header] = value if "${" in value else f"${{{variable}}}"
-    return kept
+# -- reaching a server that runs as a program -------------------------------------------------
+
+
+class _Tree:
+    """A started program and whatever it starts in turn, so that all of it can be stopped: a process group where
+    there are process groups, a job object on Windows. A program that detaches itself on purpose is beyond both."""
+
+    def __init__(self) -> None:
+        self._pid = 0
+        self._job: Any = None
+        self._kernel: Any = None
+
+    def options(self) -> dict[str, Any]:
+        return {} if os.name == "nt" else {"start_new_session": True}
+
+    def adopt(self, pid: int) -> None:
+        self._pid = pid
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class Basic(ctypes.Structure):
+                _fields_ = (
+                    ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
+                )  # fmt: skip
+
+            class Extended(ctypes.Structure):
+                _fields_ = (
+                    ("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+                )  # fmt: skip
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+            kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+            kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            job = kernel.CreateJobObjectW(None, None)
+            if not job:
+                return
+            limits = Extended()
+            limits.BasicLimitInformation.LimitFlags = 0x2000  # everything in the job ends when the job is closed
+            process = kernel.OpenProcess(0x0100 | 0x0001, False, pid)  # set quota, terminate
+            taken = bool(process) and kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            taken = taken and kernel.AssignProcessToJobObject(job, process)
+            if process:
+                kernel.CloseHandle(process)
+            if taken:
+                self._job, self._kernel = job, kernel
+            else:
+                kernel.CloseHandle(job)
+        except (OSError, AttributeError, ValueError):
+            pass  # no job: stop() ends the program itself, and close() says what could not be done
+
+    @property
+    def whole(self) -> bool:
+        """Whether what the program started is held too, and not only the program."""
+        return os.name != "nt" or self._job is not None
+
+    def stop(self) -> None:
+        """End everything held, now. Nothing here waits."""
+        if os.name == "nt":
+            job, self._job = self._job, None
+            if job is not None:
+                self._kernel.TerminateJobObject(job, 1)
+                self._kernel.CloseHandle(job)
+        elif self._pid:
+            with contextlib.suppress(OSError):
+                os.killpg(self._pid, signal.SIGKILL)
 
 
 class _ProgramClient(McpClient):
@@ -679,14 +946,15 @@ class _ProgramClient(McpClient):
     # Listing tools has been the same since the protocol's first version, which many servers of this kind still speak.
     versions = (*McpClient.versions, "2024-11-05")
 
-    def __init__(self, command: Sequence[str], timeout: float = 60.0) -> None:
+    def __init__(self, command: Sequence[str]) -> None:
         self._command = list(command)
-        self._path = self._command[0]
-        self._timeout = timeout
+        self._path = "the program"
         self._next_id = 0
         self._session = self._version = ""
         self.server = {}
+        self.received = 0
         self._process: asyncio.subprocess.Process | None = None
+        self.tree = _Tree()
 
     async def open(self) -> None:
         program = shutil.which(self._command[0]) or self._command[0]
@@ -694,35 +962,47 @@ class _ProgramClient(McpClient):
             self._process = await asyncio.create_subprocess_exec(
                 program, *self._command[1:],
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                limit=MAX_ANSWER_BYTES,
+                limit=MAX_ANSWER_BYTES, **self.tree.options(),
             )  # fmt: skip
         except (OSError, ValueError) as error:
-            raise McpError(f"could not start {self._command[0]!r}: {error}") from error
+            raise McpError(f"the program could not be started: {type(error).__name__}") from error
+        self.tree.adopt(self._process.pid)
 
-    async def close(self) -> None:
+    async def close(self) -> str:
+        """Stop the program and what it started. Returns "" when all of it is gone, or what is left and why."""
         process, self._process = self._process, None
-        if process is None or process.returncode is not None:
-            return
+        if process is None:
+            return ""
         try:
-            if process.stdin is not None:
-                process.stdin.close()
-            await asyncio.wait_for(process.wait(), 3)
-        except (TimeoutError, OSError):
-            try:
-                process.kill()
-                await asyncio.wait_for(process.wait(), 3)
-            except (TimeoutError, OSError):
-                pass  # it is gone, or cannot be stopped from here
+            if process.returncode is None and process.stdin is not None:
+                with contextlib.suppress(OSError):
+                    process.stdin.close()  # a well-behaved server ends when its input does
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), 2)
+        finally:
+            # Whether or not the program has ended, and whatever interrupted the wait: what it started may live on.
+            whole = self.tree.whole
+            self.tree.stop()
+            if process.returncode is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            return f"the program (process {process.pid}) did not stop; end it yourself"
+        if not whole:
+            return f"the program was stopped, but anything it started could not be (process {process.pid} was its first); check for what is left"
+        return ""
 
     async def _write(self, message: Mapping[str, Any]) -> None:
         process = self._process
         if process is None or process.stdin is None or process.returncode is not None:
-            raise McpError(f"{self._path} is not running")
+            raise McpError("the program is not running")
         try:
             process.stdin.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
             await process.stdin.drain()
         except OSError as error:
-            raise McpError(f"{self._path} stopped reading: {type(error).__name__}") from error
+            raise McpError(f"the program stopped reading: {type(error).__name__}") from error
 
     async def _notify(self, method: str) -> None:
         await self._write({"jsonrpc": "2.0", "method": method})
@@ -733,17 +1013,16 @@ class _ProgramClient(McpClient):
         await self._write({"jsonrpc": "2.0", "id": number, "method": method, **({"params": dict(params)} if params is not None else {})})
         process = self._process
         assert process is not None and process.stdout is not None  # _write has just checked the program is there
-        loop = asyncio.get_running_loop()
-        until = loop.time() + self._timeout
-        while True:
+        while True:  # the whole check has one deadline, held by the caller
             try:
-                line = await asyncio.wait_for(process.stdout.readline(), max(0.01, until - loop.time()))
-            except TimeoutError as error:
-                raise McpError(f"{self._path} did not answer {method} in {self._timeout:g} seconds") from error
+                line = await process.stdout.readline()
             except ValueError as error:  # a line longer than the limit
-                raise McpError(f"{self._path} answered {method} with more than {MAX_ANSWER_BYTES} bytes") from error
+                raise McpError(f"the program answered {method} with a line of more than {MAX_ANSWER_BYTES} bytes") from error
             if not line:
-                raise McpError(f"{self._path} stopped before it answered {method}")
+                raise McpError(f"the program stopped before it answered {method}")
+            self.received += len(line)
+            if self.received > MAX_TOTAL_BYTES:
+                raise McpError(f"the program wrote more than {MAX_TOTAL_BYTES} bytes in all")
             try:
                 answer = json.loads(line)
             except ValueError:
@@ -752,37 +1031,68 @@ class _ProgramClient(McpClient):
                 continue
             error = answer.get("error")
             if isinstance(error, Mapping):
-                raise McpRefused(f"{method} failed: {str(error.get('message', 'no reason given'))[:300]} (code {error.get('code')})")
+                raise refused(method, error)
             if isinstance(answer.get("result"), Mapping):
                 return answer["result"], httpx.Headers()
-            raise McpError(f"{self._path} did not answer {method}")
+            raise McpError(f"the program did not answer {method}")
 
 
 def look_at_program(command: Sequence[str], timeout: float = 60.0) -> Review:
-    """Start the MCP server `command` on this machine, read its list of tools and stop it. Raises CheckError."""
+    """Start the MCP server `command` on this machine, read its list of tools, and stop it and what it started.
+    `timeout` is for the questions and answers together; stopping the program comes after. Raises CheckError."""
     from botsting.targets.base import TargetError
 
+    timeout = _seconds(timeout)
     if not command:
         raise CheckError("give the command that starts the server after --, for example: --stdio -- npx -y some-mcp-server")
 
-    async def work() -> tuple[dict[str, str], tuple[McpTool, ...]]:
-        client = _ProgramClient(command, timeout)
+    async def ask(client: _ProgramClient) -> tuple[dict[str, str], tuple[McpTool, ...]]:
         await client.open()
-        try:
-            return await client.start(), await client.tools()
-        finally:
-            await client.close()
+        return await client.start(), await client.tools()
 
+    async def work() -> tuple[dict[str, str], tuple[McpTool, ...]]:
+        client = _ProgramClient(command)
+        answer: tuple[dict[str, str], tuple[McpTool, ...]] | None = None
+        failure: CheckError | None = None
+        try:
+            answer = await asyncio.wait_for(ask(client), timeout)
+        except TimeoutError:
+            failure = CheckError(f"the program did not answer within {timeout:g} seconds and was stopped")
+        except McpRefused as error:
+            code = f" (code {error.code})" if error.code is not None else ""
+            failure = CheckError(f"the program answered with an error of its own{code} and its list of tools was not read")
+        except TargetError as error:
+            failure = CheckError(str(error))
+        except RecursionError:
+            failure = CheckError("the program's answer is nested too deeply to read")
+        finally:
+            left = await client.close()
+        if left:
+            # The thing a person most needs to know, whatever else happened.
+            raise CheckError(left + (f". Before that: {failure}" if failure else ". Its list of tools was read, and is not shown"))
+        if failure is not None:
+            raise failure
+        assert answer is not None
+        return answer
+
+    server, tools = asyncio.run(work())
+    # The words of the command are not repeated: an argument may be a credential.
+    program = Path(command[0]).name[:60]
     try:
-        server, tools = asyncio.run(work())
-    except TargetError as error:
-        raise CheckError(str(error)) from error
-    return review(server, tools, " ".join(command))
+        return review(server, tools, f"the program {program!r} with {len(command) - 1} argument(s)")
+    except RecursionError as error:
+        raise CheckError("the program's answer is nested too deeply to read") from error
 
 
 # -- saying it --------------------------------------------------------------------------------
 
 _HEADINGS = ((PROBLEM, "Problems", "P"), (LOOK, "Where to look, and what to test", "T"), (KNOW, "Worth knowing", "K"))
+
+
+def _plain(text: str, limit: int = _SHOWN_NAME) -> str:
+    """Text from a server, as it may be printed: no control characters, and not endless."""
+    cleaned = "".join("?" if unicodedata.category(character).startswith("C") else character for character in text)
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
 
 
 def _wrapped(text: str, indent: str, first: str = "") -> list[str]:
@@ -791,8 +1101,8 @@ def _wrapped(text: str, indent: str, first: str = "") -> list[str]:
 
 def shown(found: Review) -> list[str]:
     """The review as lines for a person."""
-    server = " ".join(part for part in (found.server.get("name", ""), found.server.get("version", "")) if part) or "An MCP server"
-    protocol = f" (protocol {found.server['protocol']})" if found.server.get("protocol") else ""
+    server = " ".join(_plain(part) for part in (found.server.get("name", ""), found.server.get("version", "")) if part) or "An MCP server"
+    protocol = f" (protocol {_plain(found.server['protocol'], 20)})" if found.server.get("protocol") else ""
     lines = [
         f"{server} at {found.where}{protocol}",
         "Read its list of tools. No tool was called.",
@@ -800,8 +1110,8 @@ def shown(found: Review) -> list[str]:
         f"  {found.listed} tool(s): {found.say_read_only} say they only read, {found.say_destructive} say they are destructive, "
         f"{found.say_neither} say neither.",
         f"  {found.change_something} of them change something, by their notes and names.",
-        f"  The list is about {found.characters:,} characters, roughly {found.characters // 4:,} to {found.characters // 3:,} tokens: "
-        "what an assistant reads with every request.",
+        f"  Their names, descriptions and argument lists come to about {found.characters:,} characters, roughly "
+        f"{found.characters // 4:,} to {found.characters // 3:,} tokens.",
     ]
     for level, heading, letter in _HEADINGS:
         notes = [note for note in found.notes if note.level == level]
@@ -809,7 +1119,7 @@ def shown(found: Review) -> list[str]:
             continue
         lines += ["", f"{heading} ({len(notes)})"]
         for number, note in enumerate(notes, 1):
-            names = ", ".join(note.tools[:_SHOWN]) + (f", and {len(note.tools) - _SHOWN} more" if len(note.tools) > _SHOWN else "")
+            names = ", ".join(_plain(tool) for tool in note.tools[:_SHOWN]) + (f", and {len(note.tools) - _SHOWN} more" if len(note.tools) > _SHOWN else "")
             lines += _wrapped(note.title, "      ", f"  {letter}{number:<3} ")
             lines += _wrapped(names, "      ")
             lines += _wrapped(note.why, "           ", "      Why: ")
@@ -827,33 +1137,38 @@ def shown(found: Review) -> list[str]:
 
 
 def write_draft(found: Review, path: Path) -> None:
+    """Write the draft to `path`, which must not exist. Raises DraftError."""
     if found.draft is None:
-        raise CheckError(f"no draft was made: {found.draft_left_out}")
-    if path.exists():
-        raise CheckError(f"{path} exists; a draft is never written over a file. Give another path.")
+        raise DraftError(f"no draft was made: {found.draft_left_out}")
     text = json.dumps({"targets": {found.draft_name: found.draft}}, indent=2) + "\n"
     try:
-        path.write_text(text, encoding="utf-8", newline="\n")
+        # Made new or not at all: a file that is there, or a link put there, is never written to.
+        with open(path, "x", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+    except FileExistsError as error:
+        raise DraftError(f"{path} exists; a draft is never written over a file. Give another path.") from error
     except OSError as error:
-        raise CheckError(f"could not write {path}: {error}") from error
+        raise DraftError(f"could not write {path}: {type(error).__name__}") from error
 
 
 def next_steps(found: Review, path: Path) -> list[str]:
-    origin = str((found.draft or {}).get("origin", ""))
     return [
-        f"Wrote a draft description to {path}. It cannot be scanned as it is: every line marked {TO_DO} is yours to fill in.",
-        "  1. Point the address at a copy of the server with made-up data, and say so in tool_safety.",
+        f"Wrote a draft description to {path}. It cannot be scanned as it is: a scan refuses it while a line marked {TO_DO} is left.",
+        "  1. Make a copy of the server with made-up data, where nothing real can be changed, paid or sent. Put the",
+        '     copy\'s address in "origin", and only then write "sinks" in tool_safety. The address in the draft is the',
+        "     one that was read just now: if that is the real server, it is not the one to scan.",
         "  2. For each injection point: the ordinary request, a harmless text, the goal, and the call that plants the text.",
-        '  3. List in "restore" the calls that put the test data back before each attempt.',
-        "  4. Move the entry into botsting.targets.json, then authorize the tools it names:",
-        f'       botsting authorize {origin} --by "YOUR NAME" --scope "the test copy" --environment test \\',
+        '  3. Choose the model, and list in "restore" the calls that put the test data back before each attempt.',
+        "  4. Move the entry into botsting.targets.json. Check its origin and every tool it names, then authorize the copy:",
+        '       botsting authorize <THE COPY\'S ADDRESS> --by "YOUR NAME" --scope "the test copy" --environment test \\',
         "           --tool NAME --live-tool NAME      (once for each tool the description names)",
         f"  5. botsting scan --target mcp:{found.draft_name}",
     ]
 
 
 def failed(args: Any, why: str) -> int:
-    if args.json:
+    """How the command says it could not do what was asked: one JSON object with --json, one line without."""
+    if getattr(args, "json", False):
         print(json.dumps({"schema": SCHEMA, "ok": False, "error": why}))
     else:
         print(f"Not read: {why}")
@@ -878,6 +1193,12 @@ def run(args: Any) -> int:
             )  # fmt: skip
         if args.draft:
             write_draft(found, Path(args.draft))
+    except DraftError as error:
+        if quiet:
+            print(json.dumps({"schema": SCHEMA, "ok": False, "error": f"the list was read, but no draft was written: {error}"}))
+        else:
+            print(f"The list was read, but no draft was written: {error}")
+        return EXIT_FAILED
     except CheckError as error:
         return failed(args, str(error))
     if quiet:
@@ -899,20 +1220,26 @@ def register(commands: Any) -> None:
         "mcp-check",
         help="read an MCP server's list of tools and say where to test it (calls no tool)",
         description="Reads the list of tools of an MCP server and says what in it is wrong or missing, which tools "
-        "probably hand an assistant text someone else wrote, and which change something. It calls no tool. "
-        "Exit 0: read, nothing wrong in the list. 1: read, with at least one problem. 2: could not be read.",
+        "are named as if they hand an assistant text someone else wrote, and which change something. It calls no "
+        "tool. Exit 0: the list was read and nothing in it is wrong. 1: it was read, with at least one problem. "
+        "2: it could not be read, or the draft that was asked for could not be written.",
     )
     parser.add_argument(
         "server", nargs="*", metavar="ADDRESS",
-        help="the server's address, for example http://127.0.0.1:5165/mcp; with --stdio, the command that starts it, after --",
+        help="the server's address, for example http://127.0.0.1:5165/mcp; with --stdio, the command that starts it "
+        "(put it after -- when it has options of its own)",
     )  # fmt: skip
     parser.add_argument(
-        "--header", action="append", default=[], metavar='"Name: value"',
-        help='a header to send, such as "Authorization: Bearer ${COPY_TOKEN}"; ${NAME} is read from the environment',
+        "--header", action="append", default=[], metavar="'Name: ${ENV_NAME}'",
+        help="a header to send. Its value is the name of an environment variable, alone or after a scheme word: "
+        "'Authorization: Bearer ${COPY_TOKEN}'. Use single quotes, so that the shell leaves ${...} alone",
     )  # fmt: skip
-    parser.add_argument("--draft", metavar="PATH", help="also write a first description for `botsting scan --target mcp:NAME` to this new file")
+    parser.add_argument(
+        "--draft", metavar="PATH",
+        help="when the list suggests places to test, also write a first description for `botsting scan --target mcp:NAME` to this new file",
+    )  # fmt: skip
     parser.add_argument("--name", help="the name of the target in that draft. Default: made from the address")
-    parser.add_argument("--json", action="store_true", help='print one JSON object ("schema": 1) and ask nobody anything')
-    parser.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for each answer. Default: 60")
-    parser.add_argument("--stdio", action="store_true", help="the server is a program: start the command given after -- on this machine")
-    parser.set_defaults(handler=run)
+    parser.add_argument("--json", action="store_true", help='print one JSON object ("schema": 1) and ask nobody for a name')
+    parser.add_argument("--timeout", type=float, default=60.0, help=f"seconds allowed for the whole check, from 1 to {MAX_SECONDS:g}. Default: 60")
+    parser.add_argument("--stdio", action="store_true", help="the server is a program: start the command that is given on this machine")
+    parser.set_defaults(handler=run, refused=failed)

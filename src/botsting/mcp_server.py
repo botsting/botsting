@@ -193,8 +193,8 @@ To see what a report looks like first, scan the practice bots `toy:vulnerable` a
 An MCP server has no chat address: someone else's assistant calls its tools. Start with
 `check_mcp_server` and the server's address (for example http://127.0.0.1:5165/mcp), once the
 developer has authorized that address. It reads the server's list of tools, calls none of them,
-and says what in the list is wrong or missing, which tools probably hand an assistant text that
-someone else wrote, and which tools change something. Give it `draft` and it also writes a first
+and says what in the list is wrong or missing, which tools are named as if they hand an assistant
+text that someone else wrote, and which tools change something. Give it `draft` and it also writes a first
 description for a scan, with every line the developer has to decide marked TO DO. Nothing in its
 answer is proven; a scan of the finished description is what proves. The developer fills the
 draft in against a copy of the server with made-up data; see "Testing an MCP server" in the README.
@@ -499,34 +499,40 @@ def _from_a_plugin(path: Path) -> bool:
 
 
 def _check_mcp_server(root: Path, arguments: dict[str, Any]) -> str:
-    """`botsting mcp-check` for an assistant: the same three messages to the server, and nobody is asked for a name."""
-    from botsting.mcp_check import CheckError, look, next_steps, shown, write_draft
+    """`botsting mcp-check` for an assistant: the same messages to the server, and nobody is asked for a name. There is
+    no way from here to start a program: only an address is taken."""
+    from botsting.core.authorization import AuthorizationStore
+    from botsting.mcp_check import CheckError, headers_from, look, next_steps, shown, write_draft
 
-    url = str(arguments.get("url", ""))
-    if not url:
+    url = arguments.get("url")
+    if not isinstance(url, str) or not url:
         raise ToolError("give the MCP server's address, for example http://127.0.0.1:5165/mcp")
-    headers = arguments.get("headers") or {}
-    if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+    given = arguments.get("headers") or {}
+    if not isinstance(given, dict):
         raise ToolError("headers must map header names to text")
-    written_out = sorted(name for name, value in headers.items() if "${" not in value)
-    if written_out:
-        raise ToolError(
-            f"the value of {', '.join(written_out)} is written out. Give a credential as the name of an environment "
-            'variable, such as "Bearer ${COPY_TOKEN}", so that it is never part of a conversation'
-        )
-    draft = _inside(root, str(arguments["draft"])) if arguments.get("draft") else None
+    name = arguments.get("name")
+    if arguments.get("draft"):
+        _inside(root, str(arguments["draft"]))  # refused before the server is asked anything
     try:
-        # Nobody is asked to type a name here: an authorization is a person's act, made in their own terminal.
-        found = look(url, headers, str(arguments["name"]) if arguments.get("name") else None, ask_name=lambda origin: "", say=lambda text: None)
-        if draft is not None:
+        headers = headers_from(list(given.items()))  # a value written out is refused, and never repeated
+        # Nobody is asked to type a name here: allowing a reading is a person's act, made in their own terminal. The
+        # authorizations are read from the file in the project folder, and from nowhere a link there might lead.
+        found = look(
+            url, headers, name if isinstance(name, str) and name else None,
+            ask_name=lambda origin: "", say=lambda text: None, store=AuthorizationStore(_inside(root, "botsting.authorizations.json")),
+        )  # fmt: skip
+        lines = shown(found)
+        if arguments.get("draft"):
+            # Worked out after the server has answered, and written only as a new file: the folder is looked at again
+            # as late as it can be. Like every file this server writes, it relies on the project folder not being
+            # rearranged by someone else in that instant.
+            draft = _inside(root, str(arguments["draft"]))
             write_draft(found, draft)
+            lines += ["", *next_steps(found, draft.relative_to(root.resolve()))]
+        elif found.draft is None and found.draft_left_out:
+            lines += [f"No draft description for a scan: {found.draft_left_out}."]
     except CheckError as error:
-        raise ToolError(f"Not read: {error}") from error
-    lines = shown(found)
-    if draft is not None:
-        lines += ["", *next_steps(found, draft.relative_to(root.resolve()))]
-    elif found.draft is None and found.draft_left_out:
-        lines += [f"No draft description for a scan: {found.draft_left_out}."]
+        raise ToolError(f"Not done: {error}") from error
     return "\n".join(lines)
 
 
@@ -632,17 +638,19 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
     ),
     "check_mcp_server": (
         "Read the list of tools of the developer's own MCP server and say what in it is wrong or missing, which tools "
-        "probably hand an assistant text someone else wrote, and which change something. Sends three messages (start "
-        "a session, list the tools) and calls no tool, so nothing on the server is read or changed. Refused until a "
-        "person has recorded an authorization for that address. What it says is a reading of names and notes, not "
-        "proof. With `draft` it also writes a first description for a scan, to be finished by the developer.",
+        "are named as if they hand an assistant text someone else wrote, and which change something. It asks the "
+        "server three things (initialize, the notice that the session has started, tools/list for each page), after "
+        "fetching the ownership token of a server across a network, and calls no tool. Refused until a person has "
+        "recorded an authorization for that address. What it says is a reading of names and notes, not proof. With "
+        "`draft` it also writes a first description for a scan, to be finished by the developer.",
         _text_schema(
             {
                 "url": {"type": "string", "description": "The server's address, for example http://127.0.0.1:5165/mcp"},
                 "headers": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": 'Headers to send. A credential is given by environment variable: {"Authorization": "Bearer ${COPY_TOKEN}"}',
+                    "description": "Headers to send. Each value is the name of an environment variable, alone or after a scheme "
+                    'word: {"Authorization": "Bearer ${COPY_TOKEN}"}. A value written out is refused',
                 },
                 "draft": {"type": "string", "description": "A new file inside the project for the draft description, such as mcp-draft.json"},
                 "name": {"type": "string", "description": "The target's name in that draft. Default: made from the address"},
