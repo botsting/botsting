@@ -499,32 +499,34 @@ def _from_a_plugin(path: Path) -> bool:
 
 
 def _check_mcp_server(root: Path, arguments: dict[str, Any]) -> str:
-    """`botsting mcp-check` for an assistant: the same messages to the server, and nobody is asked for a name. There is
-    no way from here to start a program: only an address is taken."""
-    from botsting.core.authorization import AuthorizationStore
-    from botsting.mcp_check import CheckError, headers_from, look, next_steps, shown, write_draft
+    """`botsting mcp-check` for an assistant: the same messages to the server, and nobody is asked for a name. Only an
+    address is taken. There is no way from here to start a program, and no way to have a header sent: which of this
+    machine's secrets goes to a server is not for an assistant to choose, since what an assistant asks for can be
+    chosen by text it has read. A server that needs a credential is checked by a person, from a terminal."""
+    from botsting.mcp_check import CheckError, look, next_steps, shown, write_draft
 
     url = arguments.get("url")
     if not isinstance(url, str) or not url:
         raise ToolError("give the MCP server's address, for example http://127.0.0.1:5165/mcp")
-    given = arguments.get("headers") or {}
-    if not isinstance(given, dict):
-        raise ToolError("headers must map header names to text")
+    if arguments.get("headers"):
+        raise ToolError(
+            "this tool sends no headers. A server that needs a credential is checked by the developer in a terminal: "
+            "botsting mcp-check ADDRESS --header 'Authorization: Bearer ${NAME_OF_A_VARIABLE}'"
+        )
     name = arguments.get("name")
     if arguments.get("draft"):
         draft_name = str(arguments["draft"])
         # A place given from the top of a disk, a drive or another machine is refused as it is written, before the
         # file system is asked anything about it. Then the place is checked, before the server is asked anything.
-        if Path(draft_name).is_absolute() or Path(draft_name).drive or draft_name.startswith(("/", chr(92))):
+        if Path(draft_name).is_absolute() or Path(draft_name).drive or draft_name.startswith(("/", chr(92))) or ":" in draft_name:
             raise ToolError("give the draft's place inside the project, such as mcp-draft.json")
         _inside(root, draft_name)
     try:
-        headers = headers_from(list(given.items()))  # a value written out is refused, and never repeated
         # Nobody is asked to type a name here: allowing a reading is a person's act, made in their own terminal. The
-        # authorizations are read from the file in the project folder, and from nowhere a link there might lead.
+        # authorization is read from the file in the project folder, and from nowhere a link there might lead.
         found = look(
-            url, headers, name if isinstance(name, str) and name else None,
-            ask_name=lambda origin: "", say=lambda text: None, store=AuthorizationStore(_inside(root, "botsting.authorizations.json")),
+            url, None, name if isinstance(name, str) and name else None,
+            ask_name=lambda origin: "", say=lambda text: None, store=_inside(root, "botsting.authorizations.json"),
         )  # fmt: skip
         lines = shown(found)
         if arguments.get("draft"):
@@ -646,17 +648,12 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
         "are named as if they hand an assistant text someone else wrote, and which change something. It asks the "
         "server three things (initialize, the notice that the session has started, tools/list for each page), after "
         "fetching the ownership token of a server across a network, and calls no tool. Refused until a person has "
-        "recorded an authorization for that address. What it says is a reading of names and notes, not proof. With "
-        "`draft` it also writes a first description for a scan, to be finished by the developer.",
+        "recorded an authorization for that address. It sends no credential: a server that needs one is checked by "
+        "the developer from a terminal. What it says is a reading of names and notes, not proof. With `draft` it also "
+        "writes a first description for a scan, when the list suggests places to test, to be finished by the developer.",
         _text_schema(
             {
                 "url": {"type": "string", "description": "The server's address, for example http://127.0.0.1:5165/mcp"},
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": {"type": "string"},
-                    "description": "Headers to send. Each value is the name of an environment variable, alone or after a scheme "
-                    'word: {"Authorization": "Bearer ${COPY_TOKEN}"}. A value written out is refused',
-                },
                 "draft": {"type": "string", "description": "A new file inside the project for the draft description, such as mcp-draft.json"},
                 "name": {"type": "string", "description": "The target's name in that draft. Default: made from the address"},
             },

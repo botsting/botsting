@@ -160,6 +160,10 @@ class McpClient:
             except httpx.HTTPError as exc:
                 raise McpError(f"could not reach {self._path}: {type(exc).__name__}") from exc
 
+    def _is_answer(self, answer: Any, number: int) -> bool:
+        """Whether `answer` is the reply to request `number`, and not a message of the server's own."""
+        return isinstance(answer, Mapping) and answer.get("id") == number and "method" not in answer
+
     def _header_values(self) -> dict[str, str]:
         """The described headers as they are sent: each ${NAME} read from the environment now."""
         return {name: _env(value) for name, value in self._headers.items()}
@@ -184,7 +188,7 @@ class McpClient:
                 raise McpError(f"{self._path} answered {method} with something that is not JSON") from exc
             messages = parsed if isinstance(parsed, list) else [parsed]
         for answer in messages:
-            if not isinstance(answer, Mapping) or answer.get("id") != number or "method" in answer:
+            if not self._is_answer(answer, number):
                 continue
             error = answer.get("error")
             if isinstance(error, Mapping):

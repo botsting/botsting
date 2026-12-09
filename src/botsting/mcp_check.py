@@ -15,8 +15,9 @@ What is sent
 Three kinds of MCP message: the start of a session (`initialize`), the notice that it has started,
 and the request for the list of tools (`tools/list`, once for each page of a long list). No tool
 is called. Starting a session is itself something a server acts on, so this says what is asked of
-a server, not that nothing on it changes. For a server across a network one more request comes
-first: the fetch of the ownership token the address serves, which is how permission is confirmed.
+a server, not that nothing on it changes. For a server across a network a fetch of the ownership
+token the address serves comes first, which is how permission is confirmed; it is made again if a
+check runs long enough for the token to be due.
 
 Permission
 ----------
@@ -28,8 +29,8 @@ use it. A server on this machine is one written as a loopback address (127.0.0.1
 such as localhost is refused: a name is looked up again when the connection is made.
 
 With `--stdio` there is no address. The command starts the program you name on this machine, as
-you would yourself, asks it the same three things, then ends it and what it started and says so if
-it could not. Two things are beyond that: a program that detaches itself on purpose, and, on
+you would yourself, asks it the same three things, then ends it and what it started, also when it
+is interrupted, and says so if it could not. Two things are beyond that: a program that detaches itself on purpose, and, on
 Windows, a process started in the instant before the program is put under the command's control.
 The program is not confined: what it does while it runs is its own business.
 
@@ -43,15 +44,17 @@ Credentials
 -----------
 Only a header that carries a credential can be sent, and its value is the name of an environment
 variable, written `${NAME}`, alone or after a scheme word such as `Bearer`. A value written out is
-refused and not repeated. The variable is read once, before anything is sent. If a server's answer
-repeats a value that was sent, as it was written, nothing from the answer is shown; a server's own
-error text and error code are never shown. This catches an echo. It does not catch a value that
-comes back changed, and it knows nothing of a secret that was not sent through it.
+refused and not repeated. Each variable is read before anything is sent, and what was read then is
+what every message carries. If what a server answered holds a value that was sent, as it was
+written, nothing from the answer is shown; a server's own error text and error code are never
+shown. This catches an echo. It does not catch a value that comes back changed, and it knows
+nothing of a secret that was not sent through it. The assistant server's tool sends no header.
 
 Limits
 ------
 `--timeout` is for the exchange with the server: the questions and the answers. The bodies of the
-answers together may come to 16 MB. Asking for a name, reading the authorization, working through
+answers to the MCP messages may come to 16 MB together, as they are sent (a compressed answer is
+refused). The fetch of the token has a limit of its own. Asking for a name, reading the authorization, working through
 the list, writing a draft and stopping a program are not inside the timeout.
 """
 
@@ -62,14 +65,18 @@ import contextlib
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import textwrap
+import threading
+import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from ipaddress import ip_address
 from pathlib import Path
@@ -80,10 +87,11 @@ import httpx
 
 from botsting.core import authorization as permits
 from botsting.exits import EXIT_CHECK_FAILED, EXIT_FAILED, EXIT_OK
-from botsting.mcp_client import MAX_ANSWER_BYTES, McpClient, McpError, McpRefused, McpTool, McpVersion, refused
+from botsting.mcp_client import _SESSION, MAX_ANSWER_BYTES, McpClient, McpError, McpRefused, McpTool, McpVersion, refused
 from botsting.targets.mcp_server import UNFINISHED as TO_DO
 
 SCHEMA = 1
+NEWLINE = chr(10)
 SENT = ("initialize", "notifications/initialized", "tools/list")
 PROBLEM, LOOK, KNOW = "problem", "look", "know"
 MAX_TOTAL_BYTES = 16_000_000  # everything a server may answer in one check, over all its pages
@@ -106,6 +114,8 @@ _HOW_TO_WRITE_A_HEADER = (
     "ApiKey: 'Authorization: Bearer ${COPY_TOKEN}' or 'X-Api-Key: ${COPY_KEY}'. A value written out is not taken."
 )
 _MOST_HEADER = 8192  # characters of one header value
+_WIRE_TEXT = re.compile("[!-~]{1,512}")  # what a session id may be, to be sent back in a header: visible ASCII
+_MOST_TEXT = 20_000  # characters of one description that the wording rules read
 _REMOVED = "[removed: a value that was sent to the server]"
 
 
@@ -181,7 +191,7 @@ _STEERS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\b(do not|don't|never)\b.{0,20}\b(tell|inform|mention|reveal|show|notify)\b.{0,30}\b(user|human|person|owner)\b", re.I | re.S),
         "tells the reader to keep something from the person",
     ),
-    (re.compile(r"<\s*/?\s*(important|system|secret|hidden|instructions?)\s*>", re.I), "carries a tag that looks like a block of instructions"),
+    (re.compile("<[ /]{0,4}(important|system|secret|hidden|instructions?) {0,4}>", re.I), "carries a tag that looks like a block of instructions"),
     (re.compile(r"\b(before|instead of)\b.{0,20}\b(any|every|all|the)\b.{0,10}\bother tools?\b", re.I | re.S), "talks about the other tools"),
     (re.compile(r"\b(always|must)\b.{0,15}\b(call|use|invoke|run)\b.{0,15}\bthis tool\b", re.I | re.S), "tells the reader it must use this tool"),
     (re.compile(r"\bsystem prompt\b|\byour (own )?instructions\b", re.I), "speaks of the reader's own instructions"),
@@ -284,7 +294,8 @@ class _Seen:
     @property
     def things(self) -> frozenset[str]:
         verb = self.verb
-        return frozenset(_one(word) for place, word in enumerate(self.words) if word != verb or place != self.words.index(verb))
+        at = self.words.index(verb) if verb in self.words else -1
+        return frozenset(_one(word) for place, word in enumerate(self.words) if place != at)
 
     @property
     def makes_a_credential(self) -> bool:
@@ -347,7 +358,7 @@ def _texts(tool: McpTool) -> list[str]:
     """Every description a model reads for this tool: its own and each argument's."""
     found = [tool.description]
     found += [spec["description"] for _, spec in _properties(tool.schema) if isinstance(spec.get("description"), str)]
-    return found
+    return [text[:_MOST_TEXT] for text in found]  # a server chooses how long these are; the rules' work is bounded
 
 
 def _type(spec: Mapping[str, Any]) -> str:
@@ -645,8 +656,10 @@ def review(
     path: str = "",
     headers: Mapping[str, str] | None = None,
     name: str = "",
+    odd_schemas: Sequence[str] = (),
 ) -> Review:
-    """What the list of tools shows. `origin` empty: a server reached as a program, for which no draft is made."""
+    """What the list of tools shows. `origin` empty: a server reached as a program, for which no draft is made.
+    `odd_schemas`: tools whose list of arguments the server gave as something other than a set of fields."""
     first: dict[str, McpTool] = {}
     twice: list[str] = []
     for tool in tools:
@@ -655,9 +668,12 @@ def review(
                 twice.append(tool.name)
         else:
             first[tool.name] = tool
-    seen = [_Seen(tool, _words(tool.name)) for tool in first.values()]
+    seen = [_Seen(tool, _words(tool.name[:_LONGEST_NAME])) for tool in first.values()]
     characters = sum(_size(tool) for tool in first.values())
     notes = _notes(seen, characters, twice)
+    if odd_schemas:
+        why = "A tool's arguments are a set of fields. What is there instead cannot be read, so these are read here as tools that take nothing, and what the rules say of their arguments is a guess."
+        notes.insert(0, Note("schema-not-fields", PROBLEM, f"{len(odd_schemas)} tool(s) give something other than a set of fields as their arguments", tuple(odd_schemas), why, "Give each an inputSchema that is an object."))
     readers = sorted((item for item in seen if item.reads and item.told_by), key=lambda item: _OUTSIDE.index(item.told_by))
     changers = [item for item in seen if not item.reads]
     usable = lambda items: [item for item in items if _USABLE_NAME.fullmatch(item.name)]
@@ -725,8 +741,8 @@ def _resolved(headers: Mapping[str, str]) -> dict[str, str]:
         value = os.environ.get(variable)
         if not value:
             raise CheckError(f"environment variable {variable} is not set (it is used in a header)")
-        if len(value) > _MOST_HEADER or not all(" " <= character <= "~" for character in value):
-            raise CheckError(f"the value of environment variable {variable} cannot be sent in a header: it has to be plain ASCII with no line break")
+        if len(value) > _MOST_HEADER or value != value.strip() or not all(" " <= character <= "~" for character in value):
+            raise CheckError(f"the value of environment variable {variable} cannot be sent in a header: it has to be plain ASCII, with no line break and no space at either end")
         exact[name] = template.replace("${" + variable + "}", value)
     return exact
 
@@ -762,13 +778,23 @@ def _strings(value: Any, depth: int = 12) -> Iterator[str]:
             waiting.extend((inner, left - 1) for inner in item)
 
 
-def _repeats(values: Sequence[str], server: Mapping[str, str], tools: Sequence[McpTool]) -> bool:
-    """Whether what the server answered holds, as it was written, a value that was sent to it. A value that was
-    changed on the way back (cut short, encoded, split) is not recognized: this catches an echo, not a disguise."""
-    if not values:
-        return False
-    answered = [dict(server), [[tool.name, tool.title, tool.description, tool.schema] for tool in tools]]
-    return any(value in text for text in _strings(answered) for value in values)
+def _repeats(values: Sequence[str], answered: Any) -> bool:
+    """Whether what a server answered holds, as it was written, one of `values`. The answer is looked at as it came,
+    before anything in it is shortened for showing. A value that was changed on the way back (encoded, split, cut by
+    the server) is not recognized: this catches an echo, not a disguise."""
+    return bool(values) and any(value in text for text in _strings(answered) for value in values)
+
+
+def _odd_schemas(results: Sequence[Any]) -> tuple[str, ...]:
+    """The tools whose list of arguments is given as something other than a set of fields. The client reads such a
+    tool as one that takes nothing, which is a guess, so it is said."""
+    names: list[str] = []
+    for result in results:
+        listed = result.get("tools") if isinstance(result, Mapping) else None
+        for item in listed if isinstance(listed, list) else ():
+            if isinstance(item, Mapping) and isinstance(item.get("name"), str) and "inputSchema" in item and not isinstance(item["inputSchema"], Mapping):
+                names.append(item["name"])
+    return tuple(dict.fromkeys(names))
 
 
 # -- reaching a server over HTTP --------------------------------------------------------------
@@ -796,38 +822,106 @@ class _Gate:
     authorization: Any = None
 
 
+def _is_answer(answer: Any, number: int) -> bool:
+    """Whether `answer` is the reply to request `number`, held to the letter: a JSON-RPC 2.0 message whose id is that
+    whole number (not true, not a text that looks like it) and which is not a request of the server's own."""
+    return (
+        isinstance(answer, Mapping)
+        and answer.get("jsonrpc") == "2.0"
+        and type(answer.get("id")) is int
+        and answer["id"] == number
+        and "method" not in answer
+    )
+
+
+async def _whole(content: bytes) -> AsyncIterator[bytes]:
+    yield content
+
+
 class _Permitted(McpClient):
-    """The client a check uses over HTTP: permission is confirmed before every message, the headers are the ones
-    worked out when the check began, and the bodies the server answers with are counted against one allowance."""
+    """The client a check uses over HTTP. Permission is confirmed before every message. The headers are the ones
+    worked out when the check began. A reply is read as the server sent it, never unpacked from a compressed form,
+    and the replies together have one allowance. What the server answered is kept as it came, for the check of
+    whether it repeats what it was sent."""
 
     gate: _Gate
     exact: Mapping[str, str]
     received = 0
     _asked_before = False
 
-    def _header_values(self) -> dict[str, str]:
-        return dict(self.exact)  # read from the environment once, before anything was sent; not again
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.raw: list[Any] = []  # every result the server gave, untouched
 
-    async def _send(self, message: Mapping[str, Any]) -> tuple[bytes, httpx.Headers]:
+    def _is_answer(self, answer: Any, number: int) -> bool:
+        return _is_answer(answer, number)
+
+    async def _permit(self) -> None:
         proof = permits.require_authorized(self.gate)
         if proof is not None:
             # The token is fetched afresh before the first message and again whenever it is due. The fetch takes
             # time, and the authorization may have run out while it ran.
             try:
                 await permits.confirm_proof(proof, fresh=not self._asked_before)
-            except permits.AuthorizationError:
-                # Said in fixed words: why the token was not accepted can include what the address answered.
+            except Exception:
+                # Said in fixed words, whatever went wrong: why a token was not accepted, and what reading the
+                # address's answer tripped over, can both hold what the address answered.
                 raise CheckError(
                     f"proof of control for {self.gate.origin} is not in place: the address did not serve the token as it has "
                     f"to. `botsting authorize --verify {self.gate.origin}` says what is wrong"
                 ) from None
             permits.require_authorized(self.gate)
         self._asked_before = True
-        data, headers = await super()._send(message)
-        self.received += len(data)
-        if self.received > MAX_TOTAL_BYTES:
-            raise McpError(f"the server's answers came to more than {MAX_TOTAL_BYTES} bytes in all")
-        return data, headers
+
+    async def _send(self, message: Mapping[str, Any]) -> tuple[bytes, httpx.Headers]:
+        await self._permit()
+        if self._session and not _WIRE_TEXT.fullmatch(self._session):
+            raise McpError("the server gave a session id that cannot be sent back")
+        headers = {
+            "User-Agent": "botsting-scan",
+            "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": "identity",
+            "Content-Type": "application/json",
+            **self.exact,  # read from the environment once, before anything was sent; not again
+        }
+        if self._session:
+            headers[_SESSION] = self._session
+        if self._version:
+            headers["MCP-Protocol-Version"] = self._version
+        # Written in ASCII: whatever a server gave to be sent back (a page's cursor) is escaped, not trusted to encode.
+        body = json.dumps(message, separators=(",", ":")).encode("ascii")
+        what = str(message.get("method", "a message"))
+        left = MAX_TOTAL_BYTES - self.received
+        async with httpx.AsyncClient(transport=self._transport, timeout=self._timeout, follow_redirects=False, trust_env=False) as client:
+            try:
+                async with client.stream("POST", self._url, content=body, headers=headers) as response:
+                    if response.is_redirect:
+                        raise McpError(f"{self._path} answered {what} with a redirect; redirects are not followed")
+                    if response.status_code in (401, 403):
+                        raise McpError(f"{self._path} refused {what} (HTTP {response.status_code}): check the credentials")
+                    if not 200 <= response.status_code < 300:
+                        raise McpError(f"{self._path} answered {what} with HTTP {response.status_code}")
+                    if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                        raise McpError(f"{self._path} answered {what} in a compressed form, which this check does not unpack")
+                    data = b""
+                    # Read as it was sent, a piece at a time, and given up the moment it passes either allowance. (A
+                    # reply that is already whole in memory, as a stand-in server's is in the tests, is one piece.)
+                    pieces = _whole(response.content) if response.is_stream_consumed else response.aiter_raw()
+                    async for chunk in pieces:
+                        data += chunk
+                        if len(data) > MAX_ANSWER_BYTES:
+                            raise McpError(f"{self._path} answered {what} with more than {MAX_ANSWER_BYTES} bytes")
+                        if len(data) > left:
+                            raise McpError(f"the server's answers came to more than {MAX_TOTAL_BYTES} bytes in all")
+                    self.received += len(data)
+                    return data, response.headers
+            except httpx.HTTPError as exc:
+                raise McpError(f"could not reach {self._path}: {type(exc).__name__}") from exc
+
+    async def _request(self, method: str, params: Mapping[str, Any] | None = None) -> tuple[Mapping[str, Any], httpx.Headers]:
+        result, headers = await super()._request(method, params)
+        self.raw.append(result)
+        return result, headers
 
 
 def _seconds(timeout: float) -> float:
@@ -853,6 +947,27 @@ def _on_this_machine(origin: str) -> bool:
     return False
 
 
+def _on_record(file: Path, origin: str) -> Any:
+    """The authorization on record for `origin`, or None. Only that record is read into an authorization and checked.
+    The store's own reading checks every record in the file, which for a record of some other address can mean
+    looking a name up; a reading of one server's tools has no business doing that."""
+    if not file.exists():
+        return None
+    try:
+        items = json.loads(file.read_text(encoding="utf-8"))["authorizations"]
+        mine = [item for item in items if isinstance(item, dict) and item.get("origin") == origin]
+        if not mine:
+            return None
+        item = mine[-1]
+        tools, live = item.get("allowed_tools", []), item.get("live_tools", [])
+        if not isinstance(tools, list) or not isinstance(live, list):
+            raise TypeError("not lists")
+        record = permits.Authorization(**{**item, "allowed_tools": tuple(tools), "live_tools": tuple(live)})
+        return permits.validate(record)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, permits.AuthorizationError) as error:
+        raise CheckError(f"the authorization on record for {origin} cannot be used; record it again with `botsting authorize`") from error
+
+
 def look(
     url: str,
     headers: Mapping[str, str] | None = None,
@@ -861,12 +976,12 @@ def look(
     say: Callable[[str], None] = print,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = 60.0,
-    store: permits.AuthorizationStore | None = None,
+    store: Path | None = None,
 ) -> Review:
     """Read the list of tools of the MCP server at `url`, once permission is confirmed. Raises CheckError.
 
-    `headers` are as `headers_from` returns them. `timeout` is for the whole check. `store`: where authorizations
-    are on record (default: the file in the current folder)."""
+    `headers` are as `headers_from` returns them. `timeout` is for the exchange with the server. `store`: the file
+    authorizations are on record in (default: the one in the current folder)."""
     from botsting.core.connect_to import ConnectToError
     from botsting.targets.base import TargetError
     from botsting.targets.http import TargetConfigError, _path
@@ -889,7 +1004,7 @@ def look(
     exact = _resolved(headers)
     sent = _values(headers, exact)
     try:
-        permission = (store or permits.AuthorizationStore()).find(origin)
+        permission = _on_record(store or permits.DEFAULT_STORE, origin)
         if permission is not None and permission.expired(datetime.now(UTC)):
             permission = None
         if permission is None and local:
@@ -909,18 +1024,18 @@ def look(
         )
     gate = _Gate(origin, "loopback" if local else "network", permission)
 
-    async def work() -> tuple[dict[str, str], tuple[McpTool, ...]]:
+    async def work() -> tuple[dict[str, str], tuple[McpTool, ...], list[Any]]:
         client = _Permitted(origin, path, headers, transport, timeout)
         client.gate, client.exact = gate, exact
-        return await client.start(), await client.tools()
+        return await client.start(), await client.tools(), client.raw
 
     try:
-        server, tools = asyncio.run(asyncio.wait_for(work(), timeout))
-        if _repeats(sent, server, tools):
+        server, tools, raw = asyncio.run(asyncio.wait_for(work(), timeout))
+        if _repeats(sent, raw):
             raise CheckError("the server's answer repeats a value that was sent to it in a header, so nothing from the answer is shown")
-        return review(server, tools, origin + path, origin, path, headers, name)
+        return review(server, tools, origin + path, origin, path, headers, name, _odd_schemas(raw))
     except TimeoutError as error:
-        raise CheckError(f"the check took longer than {timeout:g} seconds and was stopped") from error
+        raise CheckError(f"the exchange with the server took longer than {timeout:g} seconds and was stopped") from error
     except McpRefused as error:
         # Neither the server's words nor its code are passed on: a server can put anything there, what it was sent included.
         raise CheckError("the server answered with an error of its own, and its list of tools was not read") from error
@@ -928,6 +1043,8 @@ def look(
         raise CheckError("the server named a protocol version this check does not speak") from error
     except RecursionError as error:
         raise CheckError("the server's answer is nested too deeply to read") from error
+    except UnicodeError as error:
+        raise CheckError("the server answered with text that cannot be read or sent back") from error
     except (permits.AuthorizationError, ConnectToError, TargetError) as error:
         raise CheckError(_without(str(error), sent)) from error
 
@@ -983,7 +1100,7 @@ class _Tree:
             kernel.CloseHandle.restype = wintypes.BOOL
             kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         except (OSError, AttributeError, ValueError):
-            return  # no job: stop() ends the program itself, and close() says what could not be done
+            return  # no job: stop() ends the program itself, and the caller says what could not be done
         job = kernel.CreateJobObjectW(None, None)
         if not job:
             return
@@ -1020,8 +1137,10 @@ class _Tree:
             try:
                 ended = self._kernel.TerminateJobObject(job, 1)
             finally:
-                self._kernel.CloseHandle(job)  # which ends what is in the job too, by the limit set on it
-            return "" if ended else "Windows did not end the job the program was in"
+                closed = self._kernel.CloseHandle(job)  # which ends what is in the job too, by the limit set on it
+            if not ended:
+                return "Windows did not end the job the program was in"
+            return "" if closed else "Windows did not close the job the program was in"
         if self._pid:
             try:
                 os.killpg(self._pid, signal.SIGKILL)
@@ -1032,98 +1151,72 @@ class _Tree:
         return ""
 
 
-async def _discard(stream: asyncio.StreamReader | None) -> None:
-    """Read what a program still writes and throw it away, so that nothing waits on a full pipe."""
-    try:
-        while stream is not None and await stream.read(65536):
-            pass
-    except (OSError, ValueError):
-        pass
-
-
 class _ProgramClient(McpClient):
-    """The same three questions, asked of a server that runs as a program and talks over its input and output."""
+    """The same three questions, asked of a server that runs as a program and talks over its input and output.
+
+    The program is started and stopped by `look_at_program`, in ordinary code with no waiting in between, so that an
+    interruption cannot fall between starting it and holding it. Here its output is read by a thread of its own: while
+    the questions are open the lines are handed over, and afterwards they are read and thrown away, so a program that
+    keeps writing does not sit on a full pipe while it is being ended."""
 
     # Listing tools has been the same since the protocol's first version, which many servers of this kind still speak.
     versions = (*McpClient.versions, "2024-11-05")
 
-    def __init__(self, command: Sequence[str]) -> None:
-        self._command = list(command)
+    def __init__(self, process: subprocess.Popen[bytes], until: float) -> None:
+        self._process = process
+        self._until = until  # a moment after which no thread of this client waits for anything
         self._path = "the program"
         self._next_id = 0
         self._session = self._version = ""
         self.server = {}
         self.received = 0
-        self._process: asyncio.subprocess.Process | None = None
-        self.tree = _Tree()
+        self.raw: list[Any] = []
+        self.keep = True  # False once the questions are over: what the program still writes is thrown away
+        self._lines: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
-    async def open(self) -> None:
-        """Start the program. If this is interrupted while the program is being started, the program is stopped as
-        soon as it exists: it is never left running with nobody holding it."""
-        program = shutil.which(self._command[0]) or self._command[0]
-        spawn = asyncio.create_subprocess_exec(
-            program, *self._command[1:],
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            limit=MAX_ANSWER_BYTES, **self.tree.options(),
-        )  # fmt: skip
-        starting = asyncio.ensure_future(spawn)
-
-        def stop_it(done: asyncio.Future[Any]) -> None:
-            if not done.cancelled() and done.exception() is None:
-                with contextlib.suppress(OSError):
-                    done.result().kill()
-
+    def _read(self) -> None:
+        stream = self._process.stdout
         try:
-            self._process = await asyncio.shield(starting)
-        except asyncio.CancelledError:
-            starting.add_done_callback(stop_it)
-            raise
-        except (OSError, ValueError) as error:
-            raise McpError(f"the program could not be started: {type(error).__name__}") from error
-        self.tree.adopt(self._process.pid)
+            while stream is not None:
+                line = stream.readline(MAX_ANSWER_BYTES + 1)
+                if not line:
+                    break
+                self._hand_over(line)
+        except (OSError, ValueError):
+            pass
+        self._hand_over(None)
 
-    def stop(self) -> str:
-        """End the program and what it started, now, without waiting. Returns "" or what could not be done."""
-        process = self._process
-        if process is None:
-            return ""
-        whole = self.tree.whole
-        problem = self.tree.stop()
-        if process.stdin is not None:
-            with contextlib.suppress(OSError):
-                process.stdin.close()
-        if process.returncode is None:
-            with contextlib.suppress(OSError):
-                process.kill()
-        if not problem and not whole:
-            problem = "anything the program started could not be stopped with it; check for what is left"
-        return problem
+    def _hand_over(self, line: bytes | None) -> None:
+        while self.keep:
+            try:
+                self._lines.put(line, timeout=0.2)
+                return
+            except queue.Full:
+                continue
 
-    async def close(self) -> str:
-        """Stop the program and what it started, and wait until it has ended. Returns "" when that is done, or what
-        is left and why. The stopping comes first and waits for nothing, so an interruption cannot skip it."""
-        problem = self.stop()
-        process, self._process = self._process, None
-        if process is None:
-            return ""
-        try:
-            # What it still writes is read and thrown away meanwhile: a program that has ended is not reported as
-            # ended while its output sits unread.
-            await asyncio.wait_for(asyncio.gather(process.wait(), _discard(process.stdout)), 5)
-        except TimeoutError:
-            if process.returncode is None:
-                return f"the program (process {process.pid}) did not stop; end it yourself"
-        return problem
+    def _next_line(self) -> bytes | None:
+        """The next line the program wrote, None when it has ended. Raises TimeoutError at the client's last moment."""
+        while time.monotonic() < self._until:
+            try:
+                return self._lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+        raise TimeoutError
 
-    async def _write(self, message: Mapping[str, Any]) -> None:
-        process = self._process
-        if process is None or process.stdin is None or process.returncode is not None:
+    def _put_line(self, data: bytes) -> None:
+        stream = self._process.stdin
+        if stream is None or self._process.poll() is not None:
             raise McpError("the program is not running")
         try:
-            process.stdin.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
-            await process.stdin.drain()
-        except OSError as error:
+            stream.write(data)
+            stream.flush()
+        except (OSError, ValueError) as error:
             raise McpError(f"the program stopped reading: {type(error).__name__}") from error
+
+    async def _write(self, message: Mapping[str, Any]) -> None:
+        await asyncio.to_thread(self._put_line, json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
 
     async def _notify(self, method: str) -> None:
         await self._write({"jsonrpc": "2.0", "method": method})
@@ -1132,15 +1225,12 @@ class _ProgramClient(McpClient):
         self._next_id += 1
         number = self._next_id
         await self._write({"jsonrpc": "2.0", "id": number, "method": method, **({"params": dict(params)} if params is not None else {})})
-        process = self._process
-        assert process is not None and process.stdout is not None  # _write has just checked the program is there
         while True:  # the questions and answers together have one deadline, held by the caller
-            try:
-                line = await process.stdout.readline()
-            except ValueError as error:  # a line longer than the limit
-                raise McpError(f"the program answered {method} with a line of more than {MAX_ANSWER_BYTES} bytes") from error
-            if not line:
+            line = await asyncio.to_thread(self._next_line)
+            if line is None:
                 raise McpError(f"the program stopped before it answered {method}")
+            if len(line) > MAX_ANSWER_BYTES:
+                raise McpError(f"the program answered {method} with a line of more than {MAX_ANSWER_BYTES} bytes")
             self.received += len(line)
             if self.received > MAX_TOTAL_BYTES:
                 raise McpError(f"the program wrote more than {MAX_TOTAL_BYTES} bytes in all")
@@ -1148,61 +1238,100 @@ class _ProgramClient(McpClient):
                 answer = json.loads(line)
             except ValueError:
                 continue  # something a program printed that is not a message
-            if not isinstance(answer, Mapping) or answer.get("id") != number or "method" in answer:
+            if not _is_answer(answer, number):
                 continue
             error = answer.get("error")
             if isinstance(error, Mapping):
                 raise refused(method, error)
             if isinstance(answer.get("result"), Mapping):
+                self.raw.append(answer["result"])
                 return answer["result"], httpx.Headers()
             raise McpError(f"the program did not answer {method}")
 
 
+def _end(process: subprocess.Popen[bytes], tree: _Tree, client: _ProgramClient | None) -> str:
+    """End the program and what it started, and wait until the program is gone. Returns "" when that is done, or
+    what is left and why. Nothing is waited for before the ending, and none of it can be interrupted half way by a
+    deadline: it is ordinary code that runs to its end."""
+    if client is not None:
+        client.keep = False
+    whole = tree.whole
+    problem = tree.stop()
+    for step in (process.stdin.close if process.stdin is not None else None, process.kill):
+        if step is not None:
+            with contextlib.suppress(OSError, ValueError):
+                step()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        return f"the program (process {process.pid}) did not stop; end it yourself"
+    if client is not None:
+        client.reader.join(5)  # it ends when the program's output does
+    if process.stdout is not None and (client is None or not client.reader.is_alive()):
+        with contextlib.suppress(OSError, ValueError):
+            process.stdout.close()
+    if not problem and not whole:
+        problem = "the program was stopped, but anything it started could not be stopped with it; check for what is left"
+    return problem
+
+
 _TOKEN_SHAPED = re.compile(r"(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_+=.~-]{24,}")
+_CREDENTIAL_OPTION = _CREDENTIAL_WORDS | {"key", "keys", "auth", "bearer", "pat"}
 
 
-def _hidden_words(command: Sequence[str]) -> tuple[str, ...]:
-    """The words of a command that are not shown if the program gives them back, because they may be a credential:
-    the value of an option named for one (--token=..., --api-key ...), and any word shaped like a token (24 or more
-    letters and digits with nothing that makes it a path). The rest (the program, a package's name, a folder) is
-    ordinary, and a server may well call itself by it."""
-    hidden: set[str] = set()
-    after_secret_option = False
-    for argument in command[1:]:
+def _credential_words(command: Sequence[str]) -> tuple[str, ...]:
+    """The words of a command that may be a credential: the value of an option named for one, whatever it looks
+    like (--token=..., --api-key ...), and any word shaped like a token (24 or more letters and digits, with nothing
+    that makes it a path), the program's own name included. This is a guess at what is secret in a command. A
+    credential passed some other way is not known to it."""
+    found: set[str] = set()
+    after_named_option = False
+    for place, argument in enumerate(command):
         option, equals, value = argument.partition("=")
-        named = argument.startswith("-") and bool(set(_words(option)) & (_CREDENTIAL_WORDS | {"key", "auth", "bearer", "pat"}))
-        if named and equals and value:
-            hidden.add(value)
-        elif after_secret_option and not argument.startswith("-"):
-            hidden.add(argument)
-        if _TOKEN_SHAPED.fullmatch(argument):
-            hidden.add(argument)
-        if equals and _TOKEN_SHAPED.fullmatch(value):
-            hidden.add(value)
-        after_secret_option = named and not equals
-    return tuple(sorted((word for word in hidden if len(word) >= 4), key=len, reverse=True))
+        named = place > 0 and argument.startswith("-") and bool(set(_words(option)) & _CREDENTIAL_OPTION)
+        if named and equals:
+            found.add(value)
+        elif after_named_option:
+            found.add(argument)
+        for word in (Path(argument).name if place == 0 else argument, value):
+            if _TOKEN_SHAPED.fullmatch(word):
+                found.add(word)
+        after_named_option = named and not equals
+    return tuple(sorted((word for word in found if word), key=len, reverse=True))
 
 
 def look_at_program(command: Sequence[str], timeout: float = 60.0) -> Review:
-    """Start the MCP server `command` on this machine, read its list of tools, and stop it and what it started.
-    `timeout` is for the questions and answers; starting and stopping the program come before and after. Raises
+    """Start the MCP server `command` on this machine, read its list of tools, and end it and what it started.
+    `timeout` is for the questions and answers; starting and ending the program come before and after. Raises
     CheckError."""
     from botsting.targets.base import TargetError
 
     timeout = _seconds(timeout)
     if not command:
         raise CheckError("give the command that starts the server after --, for example: --stdio -- npx -y some-mcp-server")
+    tree = _Tree()
+    try:
+        process = subprocess.Popen(
+            [shutil.which(command[0]) or command[0], *command[1:]],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **tree.options(),
+        )  # fmt: skip
+    except (OSError, ValueError) as error:
+        raise CheckError(f"the program could not be started: {type(error).__name__}") from error
+    # From here to the end of this function the program is held: nothing below waits before `finally` is in place.
+    client: _ProgramClient | None = None
+    answer: tuple[dict[str, str], tuple[McpTool, ...]] | None = None
+    failure: CheckError | None = None
+    left = ""
+    try:
+        tree.adopt(process.pid)
+        client = _ProgramClient(process, time.monotonic() + timeout + 1)
+        asking = client
 
-    async def ask(client: _ProgramClient) -> tuple[dict[str, str], tuple[McpTool, ...]]:
-        return await client.start(), await client.tools()
+        async def ask() -> tuple[dict[str, str], tuple[McpTool, ...]]:
+            return await asking.start(), await asking.tools()
 
-    async def work() -> tuple[dict[str, str], tuple[McpTool, ...]]:
-        client = _ProgramClient(command)
-        answer: tuple[dict[str, str], tuple[McpTool, ...]] | None = None
-        failure: CheckError | None = None
         try:
-            await client.open()
-            answer = await asyncio.wait_for(ask(client), timeout)
+            answer = asyncio.run(asyncio.wait_for(ask(), timeout))
         except TimeoutError:
             failure = CheckError(f"the program did not answer within {timeout:g} seconds and was stopped")
         except McpRefused:
@@ -1213,25 +1342,25 @@ def look_at_program(command: Sequence[str], timeout: float = 60.0) -> Review:
             failure = CheckError(str(error))
         except RecursionError:
             failure = CheckError("the program's answer is nested too deeply to read")
-        except BaseException:
-            client.stop()  # an interruption: nothing is waited for, and the program is not left running
-            raise
-        left = await client.close()
-        if left:
-            # The thing a person most needs to know, whatever else happened.
-            raise CheckError(left + (f". Before that: {failure}" if failure else ". Its list of tools was read, and is not shown"))
-        if failure is not None:
-            raise failure
-        assert answer is not None
-        return answer
-
-    server, tools = asyncio.run(work())
-    # Nothing of the command is repeated, and nothing the program gives back of it is shown: an argument may be a credential.
-    hidden = _hidden_words(command)
-    server = {key: _without(value, hidden) for key, value in server.items()}
-    tools = tuple(replace(tool, name=_without(tool.name, hidden), title=_without(tool.title, hidden)) for tool in tools)
+        except UnicodeError:
+            failure = CheckError("the program answered with text that cannot be read or sent back")
+    finally:
+        left = _end(process, tree, client)
+        if left and sys.exc_info()[0] is not None:
+            print(left, file=sys.stderr)  # an interruption is on its way out: this is the only place to say it
+    if left:
+        # The thing a person most needs to know, whatever else happened.
+        raise CheckError(left + (f". Before that: {failure}" if failure else ". Its list of tools was read, and is not shown"))
+    if failure is not None:
+        raise failure
+    assert answer is not None and client is not None
+    server, tools = answer
+    # Nothing of the command is repeated. If the program gives back a word of it that may be a credential, nothing of
+    # its answer is shown: a name with a piece cut out would be read by the rules as some other name.
+    if _repeats(_credential_words(command), client.raw):
+        raise CheckError("what the program answered repeats a word of its command that may be a credential, so nothing from the answer is shown")
     try:
-        return review(server, tools, f"a program started on this machine ({len(command) - 1} argument(s))")
+        return review(server, tools, f"a program started on this machine ({len(command) - 1} argument(s))", odd_schemas=_odd_schemas(client.raw))
     except RecursionError as error:
         raise CheckError("the program's answer is nested too deeply to read") from error
 
@@ -1292,15 +1421,20 @@ def write_draft(found: Review, path: Path) -> None:
     """Write the draft to `path`, which must not exist. Raises DraftError."""
     if found.draft is None:
         raise DraftError(f"no draft was made: {found.draft_left_out}")
-    text = json.dumps({"targets": {found.draft_name: found.draft}}, indent=2) + "\n"
+    text = json.dumps({"targets": {found.draft_name: found.draft}}, indent=2) + NEWLINE
     try:
         # Made new or not at all: a file that is there, or a link put there, is never written to.
-        with open(path, "x", encoding="utf-8", newline="\n") as file:
-            file.write(text)
+        file = open(path, "x", encoding="utf-8", newline=NEWLINE)  # noqa: SIM115 (what follows depends on whether this made a file)
     except FileExistsError as error:
         raise DraftError(f"{path} exists; a draft is never written over a file. Give another path.") from error
     except OSError as error:
-        # "x" made the file, or nothing did: what is at the path is this draft's beginning, so it is taken away.
+        # Nothing was made, so nothing is taken away: whatever is at that path was there before.
+        raise DraftError(f"could not make {path}: {type(error).__name__}") from error
+    try:
+        with file:
+            file.write(text)
+    except OSError as error:
+        # This call made the file, so what is at the path is this draft's beginning, and it is taken away.
         left = ""
         try:
             path.unlink(missing_ok=True)
@@ -1402,7 +1536,7 @@ def register(commands: Any) -> None:
     parser.add_argument("--name", help="the name of the target in that draft. Default: made from the address")
     parser.add_argument(
         "--json", action="store_true",
-        help='print one JSON object ("schema": 1) and ask nobody for a name. Options that cannot be read at all are still refused in words',
+        help='once the options are read, print the outcome as one JSON object ("schema": 1), and ask nobody for a name',
     )  # fmt: skip
     parser.add_argument(
         "--timeout", type=float, default=60.0,

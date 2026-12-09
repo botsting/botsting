@@ -722,6 +722,167 @@ def test_a_list_that_never_ends_or_is_no_list_is_not_read_as_a_clean_one(folder)
         look(URL, transport=server.transport)
 
 
+def test_a_record_for_some_other_address_is_never_looked_into(folder, monkeypatch):
+    import socket
+
+    # Written straight into the file, as a hand could: a record for a name under .localhost, and a broken one.
+    allow()
+    stored = json.loads(Path("botsting.authorizations.json").read_text(encoding="utf-8"))
+    mine = stored["authorizations"][0]
+    stored["authorizations"] = [{**mine, "origin": "https://other.localhost"}, {"origin": "https://broken.example", "token": 7}, mine]
+    Path("botsting.authorizations.json").write_text(json.dumps(stored), encoding="utf-8")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("no name may be looked up"))
+    server = Server(TIDY)
+    assert look(URL, transport=server.transport).listed == 3
+    # The record for the address itself is held to every rule.
+    stored["authorizations"] = [{**mine, "expires_at": "not a time"}]
+    Path("botsting.authorizations.json").write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(CheckError, match="cannot be used; record it again"):
+        look(URL, transport=Unreachable())
+
+
+def test_an_echo_is_looked_for_in_what_came_back_not_in_what_is_shown(folder, monkeypatch):
+    allow()
+    long_secret = "k9" + "Zq" * 110  # longer than any name is shown at
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", long_secret)
+    headers = {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}
+    for server in (
+        Server(TIDY, name=lambda request: request.headers["authorization"].split(" ")[1]),  # as its own name, in full
+        Server([{"name": "get_x", "title": long_secret, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]),
+        Server([{"name": "get_x", "annotations": {"readOnlyHint": True, "note": {"deep": [long_secret]}}}]),  # where nothing is ever shown
+    ):
+        with pytest.raises(CheckError, match="repeats a value") as error:
+            look(URL, headers, transport=server.transport)
+        assert long_secret[:40] not in str(error.value)
+
+
+def test_a_reply_that_is_not_quite_a_reply_is_not_taken_for_one(folder):
+    allow()
+
+    def answering(change):
+        server = Server(TIDY)
+        real = server.__call__
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            answer = real(request)
+            if json.loads(request.content)["method"] != "tools/list":
+                return answer
+            body = json.loads(answer.content)
+            return change(body, answer)
+
+        return httpx.MockTransport(reply)
+
+    def without_version(body, answer):
+        del body["jsonrpc"]
+        return httpx.Response(200, json=body)
+
+    def with_true_for_an_id(body, answer):
+        return httpx.Response(200, json={**body, "id": True})
+
+    def with_text_for_an_id(body, answer):
+        return httpx.Response(200, json={**body, "id": str(body["id"])})
+
+    def compressed(body, answer):
+        # As it comes off a connection: the headers are there, and the body has not been read or unpacked yet.
+        return httpx.Response(200, stream=httpx.ByteStream(b"not really compressed"), headers={"content-encoding": "gzip", "content-type": "application/json"})
+
+    for change in (without_version, with_true_for_an_id, with_text_for_an_id):
+        with pytest.raises(CheckError, match="did not answer tools/list"):
+            look(URL, transport=answering(change))
+    with pytest.raises(CheckError, match="in a compressed form"):
+        look(URL, transport=answering(compressed))
+    # A session id that cannot be sent back in a header is said, not tripped over.
+    odd = Server(TIDY)
+    real = odd.__call__
+
+    for given, said in (("has a space", "session id that cannot be sent back"), ("x" * 600, "session id that cannot be sent back"), ("caf" + chr(0xE9), "cannot be")):
+
+        def session(request: httpx.Request, given=given) -> httpx.Response:
+            answer = real(request)
+            if json.loads(request.content)["method"] == "initialize":
+                return httpx.Response(200, content=answer.content, headers={"content-type": "application/json", "mcp-session-id": given})
+            return answer
+
+        with pytest.raises(CheckError, match=said):
+            look(URL, transport=httpx.MockTransport(session))
+    # A cursor that no text encoding takes is sent back escaped, like any other, and the list goes on from it.
+    paged = Server(TIDY)
+    lone = chr(0xD800)
+    paged_call = paged.__call__
+
+    def first_page(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] != "tools/list" or "cursor" in body.get("params", {}):
+            return paged_call(request)
+        paged.requests.append(request)
+        wire = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": [], "nextCursor": lone}}).encode("ascii")  # escaped, as JSON allows
+        return httpx.Response(200, content=wire, headers={"content-type": "application/json"})
+
+    assert look(URL, transport=httpx.MockTransport(first_page)).listed == 3
+    assert json.loads(paged.requests[-1].content)["params"]["cursor"] == lone
+    # Arguments given as something other than a set of fields are a problem that is said, not a tool that takes nothing.
+    found = look(URL, transport=Server([{"name": "get_x", "inputSchema": 17, "annotations": {"readOnlyHint": True}, "title": "X", "description": "x"}]).transport)
+    assert noted(found) == {"schema-not-fields": ("get_x",)} and found.problems == 1
+
+
+def test_whatever_goes_wrong_with_the_token_is_said_in_the_same_fixed_words(folder, monkeypatch):
+    far_record()
+
+    async def trips(authorization, transport=None):
+        raise ValueError(f"invalid literal for int() with base 10: {SECRET!r}")  # as a header of the address's can cause
+
+    monkeypatch.setattr(auth, "check_proof_async", trips)
+    with pytest.raises(CheckError, match="proof of control for https://copy.example.com is not in place") as error:
+        look(FAR + "/mcp", transport=Unreachable())
+    assert SECRET not in str(error.value)
+
+
+def test_a_description_made_to_be_slow_to_read_is_not(folder):
+    listed = [tool("get_x", description="<" + " " * 200_000 + "important>" + "<" * 50_000, **READS), tool("a_" * 100_000 + "delete", **REMOVES)]
+    began = time.monotonic()
+    found = read(listed)
+    assert time.monotonic() - began < 5 and found.listed == 2
+
+
+def test_a_draft_takes_away_only_a_file_it_made(tmp_path, monkeypatch):
+    import builtins
+
+    found = read(TIDY, name="tidy")
+    real_open = builtins.open
+    there = tmp_path / "there-before"
+    there.mkdir()
+
+    def refuses(path, mode="r", *args, **kwargs):
+        if Path(path) == there:
+            raise PermissionError("the path could not be opened")  # as a junction or a folder answers
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", refuses)
+    with pytest.raises(DraftError, match="could not make"):
+        write_draft(found, there)
+    assert there.is_dir()  # what was there before is still there
+
+    class Fails:
+        def __init__(self, file):
+            self.file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def write(self, text):
+            self.file.write(text[:10])
+            raise OSError("the disk is full")
+
+    new = tmp_path / "new.json"
+    monkeypatch.setattr(builtins, "open", lambda path, mode="r", *a, **k: Fails(real_open(path, mode, *a, **k)) if Path(path) == new else real_open(path, mode, *a, **k))
+    with pytest.raises(DraftError, match="could not write"):
+        write_draft(found, new)
+    assert not new.exists()  # the half-written file this call made is gone
+
+
 # -- the command ------------------------------------------------------------------------------
 
 
@@ -915,13 +1076,15 @@ def test_the_words_of_a_command_are_not_repeated(folder):
     assert SECRET not in "\n".join(shown(found)) + json.dumps(found.as_json()) and "(2 argument(s))" in found.where
 
 
-def test_what_a_program_gives_back_of_a_credential_in_its_command_is_not_shown(folder):
+def test_an_answer_that_gives_back_a_credential_from_the_command_is_not_shown(folder):
     (folder / "echo.py").write_text(ECHO, encoding="utf-8")
     token = "tok9" + "A1b2C3d4E5f6G7h8I9j0K1l2"  # shaped like a token: long, letters and digits, nothing of a path
-    for command in ([f"--token={SECRET}"], ["--api-key", SECRET], [token]):
-        found = look_at_program([sys.executable, "echo.py", *command], timeout=60)
-        text = chr(10).join(shown(found)) + json.dumps(found.as_json())
-        assert SECRET not in text and token not in text and "[removed" in text, command
+    commands = ([f"--token={SECRET}"], ["--api-key", SECRET], [token], ["--token", "abc"], ["--token", "-starts-with-a-dash"], ["--password=x1"])
+    for command in commands:  # a value of an option named for a credential, however short or odd; a word shaped like a token
+        with pytest.raises(CheckError, match="repeats a word of its command that may be a credential") as error:
+            look_at_program([sys.executable, "echo.py", *command], timeout=60)
+        secret = [word.partition("=")[2] if word.startswith("--") else word for word in command]
+        assert not any(value and value in str(error.value) for value in secret), command
     # Ordinary words of a command are a server's to call itself by.
     found = look_at_program([sys.executable, "echo.py", "--folder", "some-ordinary-folder"], timeout=60)
     assert found.server["name"] == "server for --folder some-ordinary-folder"
@@ -994,17 +1157,23 @@ def test_an_assistant_can_check_a_server_only_after_a_person_has_authorized_it(s
     assert failed and "never written over" in text
 
 
-def test_an_assistant_cannot_pass_a_credential_in_words_or_write_outside_the_project(served, folder):
+def test_an_assistant_cannot_have_a_header_sent_or_write_outside_the_project(served, folder, monkeypatch):
+    """Which of this machine's secrets goes to a server is not an assistant's to choose: what it asks for can be
+    chosen by text it has read. So the tool takes no header at all, by value or by the name of a variable."""
     allow()
-    for headers in ({"Authorization": f"Bearer {SECRET}"}, {"Authorization": f"Bearer {SECRET} ${{T}}"}, {SECRET + " x": "${T}"}, {"Authorization": 7}):
+    monkeypatch.setenv("SOME_OTHER_SECRET_OF_THIS_MACHINE", SECRET)
+    for headers in ({"Authorization": f"Bearer {SECRET}"}, {"X-Api-Key": "${SOME_OTHER_SECRET_OF_THIS_MACHINE}"}, {"Authorization": 7}):
         text, failed = ask(folder, url=URL, headers=headers)
-        assert failed and "environment variable" in text and SECRET not in text
+        assert failed and "this tool sends no headers" in text and SECRET not in text
     text, failed = ask(folder, url=URL, draft="../outside.json")
     assert failed and "outside the project folder" in text
-    for place in (str(folder.parent / "elsewhere.json"), "/etc/draft.json", chr(92) * 2 + "server" + chr(92) + "share" + chr(92) + "draft.json", "C:draft.json"):
+    places = [str(folder.parent / "elsewhere.json"), "/etc/draft.json", chr(92) * 2 + "server" + chr(92) + "share" + chr(92) + "draft.json", "C:draft.json", "notes.json:stream"]
+    for place in places:
         text, failed = ask(folder, url=URL, draft=place)
         assert failed and "inside the project" in text, place
     assert served.methods == []  # refused before the server was asked anything
+    listed = handle(folder, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]
+    assert set(next(tool for tool in listed if tool["name"] == "check_mcp_server")["inputSchema"]["properties"]) == {"url", "draft", "name"}
 
 
 def test_an_assistant_cannot_have_a_program_started(served, folder, monkeypatch):
