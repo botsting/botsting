@@ -38,6 +38,10 @@ class McpError(TargetError):
     """The server could not be reached, or did not answer as an MCP server does."""
 
 
+class McpVersion(McpError):
+    """The server named a protocol version this client does not speak. The message repeats what the server named."""
+
+
 class McpRefused(McpError):
     """The server answered the request with an error of its own."""
 
@@ -130,7 +134,7 @@ class McpClient:
 
     async def _send(self, message: Mapping[str, Any]) -> tuple[bytes, httpx.Headers]:
         headers = {"User-Agent": "botsting-scan", "Accept": "application/json, text/event-stream"}
-        headers.update({name: _env(value) for name, value in self._headers.items()})
+        headers.update(self._header_values())
         if self._session:
             headers[_SESSION] = self._session
         if self._version:
@@ -155,6 +159,10 @@ class McpClient:
                     return data, response.headers
             except httpx.HTTPError as exc:
                 raise McpError(f"could not reach {self._path}: {type(exc).__name__}") from exc
+
+    def _header_values(self) -> dict[str, str]:
+        """The described headers as they are sent: each ${NAME} read from the environment now."""
+        return {name: _env(value) for name, value in self._headers.items()}
 
     async def _notify(self, method: str) -> None:
         await self._send({"jsonrpc": "2.0", "method": method})
@@ -195,7 +203,7 @@ class McpClient:
         )
         version = result.get("protocolVersion")
         if version not in self.versions:
-            raise McpError(f"the server speaks protocol version {str(version)[:40]!r}, which this client does not")
+            raise McpVersion(f"the server speaks protocol version {str(version)[:40]!r}, which this client does not")
         self._version = str(version)
         self._session = headers.get(_SESSION, "")
         info = result.get("serverInfo")
@@ -236,9 +244,12 @@ class McpClient:
                         hints={str(key): value for key, value in notes.items() if isinstance(value, bool)},
                     )
                 )
-            cursor = result.get("nextCursor") if isinstance(result.get("nextCursor"), str) else None
-            if not cursor:
-                return tuple(found)
+            cursor = result.get("nextCursor")
+            if cursor is None or cursor == "":
+                return tuple(found)  # no further page: the field is absent, null or empty
+            if not isinstance(cursor, str):
+                # Something is there and it is not a page to ask for. The list may go on, so it is not a whole list.
+                raise McpError("the server answered tools/list with a next page that cannot be asked for")
             if cursor in asked:
                 raise endless  # a page that points back at one already read
             asked.add(cursor)

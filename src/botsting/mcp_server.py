@@ -512,7 +512,12 @@ def _check_mcp_server(root: Path, arguments: dict[str, Any]) -> str:
         raise ToolError("headers must map header names to text")
     name = arguments.get("name")
     if arguments.get("draft"):
-        _inside(root, str(arguments["draft"]))  # refused before the server is asked anything
+        draft_name = str(arguments["draft"])
+        # A place given from the top of a disk, a drive or another machine is refused as it is written, before the
+        # file system is asked anything about it. Then the place is checked, before the server is asked anything.
+        if Path(draft_name).is_absolute() or Path(draft_name).drive or draft_name.startswith(("/", chr(92))):
+            raise ToolError("give the draft's place inside the project, such as mcp-draft.json")
+        _inside(root, draft_name)
     try:
         headers = headers_from(list(given.items()))  # a value written out is refused, and never repeated
         # Nobody is asked to type a name here: allowing a reading is a person's act, made in their own terminal. The
@@ -523,9 +528,9 @@ def _check_mcp_server(root: Path, arguments: dict[str, Any]) -> str:
         )  # fmt: skip
         lines = shown(found)
         if arguments.get("draft"):
-            # Worked out after the server has answered, and written only as a new file: the folder is looked at again
-            # as late as it can be. Like every file this server writes, it relies on the project folder not being
-            # rearranged by someone else in that instant.
+            # Worked out again after the server has answered, and written only as a new file. This is a look at the
+            # folder as it is at that moment: like every file this server reads or writes, it relies on nobody else
+            # rearranging the project folder at the same time. It is not a guard against someone who can.
             draft = _inside(root, str(arguments["draft"]))
             write_draft(found, draft)
             lines += ["", *next_steps(found, draft.relative_to(root.resolve()))]

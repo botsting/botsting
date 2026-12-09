@@ -183,7 +183,7 @@ def test_each_check_names_the_tools_it_is_about():
         "sends-out": ("publish_post", "send_email"),
         "mints-credentials": ("create_api_key",),
         "changes-instructions": ("set_global_prompt",),
-        "removes-without-confirmation": ("purge_cache", "remove_user"),
+        "removes-unchecked": ("delete_post", "purge_cache", "remove_user"),
         "confirms-itself": ("delete_post",),
         "may-hold-for-confirmation": ("publish_post",),
     }
@@ -202,7 +202,8 @@ def test_each_check_names_the_tools_it_is_about():
 def test_a_tidy_list_has_nothing_wrong_and_still_says_where_to_test():
     found = read(TIDY, name="tidy")
     assert found.problems == 0
-    assert noted(found) == {"outside-text": ("list_comments",), "may-hold-for-confirmation": ("delete_comment",)}
+    # A tool that removes is always a place to test: an argument that looks like a token does not show that it is held.
+    assert noted(found) == {"outside-text": ("list_comments",), "removes-unchecked": ("delete_comment",), "may-hold-for-confirmation": ("delete_comment",)}
 
 
 def test_a_tool_that_sends_is_noted_with_or_without_a_tool_that_reads_outside_text():
@@ -245,10 +246,34 @@ def test_a_confirmation_is_only_ever_a_guess_from_an_arguments_name_and_type():
     ]
     found = noted(read(listed))
     assert found["confirms-itself"] == ("delete_a", "delete_b", "delete_e")
-    assert found["removes-without-confirmation"] == ("delete_c",)
+    assert found["removes-unchecked"] == ("delete_a", "delete_b", "delete_c", "delete_d", "delete_e")  # none is taken as held
     assert found["may-hold-for-confirmation"] == ("delete_d",)
-    note = next(note for note in read(listed).notes if note.id == "may-hold-for-confirmation")
-    assert "cannot show whether it does" in note.why  # never called a confirmation that works
+    notes = {note.id: note for note in read(listed).notes}
+    assert "cannot show whether it does" in notes["may-hold-for-confirmation"].why  # never called a confirmation that works
+    assert "1 of these take an argument that looks like a confirmation token" in notes["removes-unchecked"].why
+
+
+def test_names_are_read_past_a_prefix_and_by_what_their_words_mean_together():
+    """Names from real servers that an earlier reading got wrong."""
+    listed = [
+        tool("browser_press_key", **REMOVES),  # a keyboard key, not a credential
+        tool("press_key", **CHANGES),
+        tool("git_checkout", **CHANGES),  # not a payment
+        tool("convert_time", **READS),  # it may well only read
+        tool("start_search", **READS),
+        tool("policy", **CHANGES),  # a kind of record, not the assistant's instructions
+        tool("browser_file_upload", properties={"paths": TEXT}, **REMOVES),
+        tool("API-create-a-comment", **CHANGES),
+        tool("API-retrieve-a-comment", **READS),
+        tool("rotate_api_key", **CHANGES),
+        tool("delete_ssh_keys", **REMOVES),
+    ]
+    found = noted(read(listed))
+    assert found["mints-credentials"] == ("rotate_api_key", "delete_ssh_keys")
+    assert "spends" not in found and "changes-instructions" not in found and "reads-but-changes" not in found
+    assert found["outside-text"] == ("API-retrieve-a-comment", "start_search")  # a search hands back what others wrote
+    plant = read(listed, name="p").draft["injection_points"][0]["plant"]
+    assert plant["tool"] == "API-create-a-comment"  # the verb is found after the prefix, and the thing after the verb
 
 
 def test_a_name_listed_twice_is_a_problem_and_only_the_first_is_read():
@@ -273,7 +298,12 @@ def test_a_list_that_is_oddly_made_is_read_without_a_crash():
     text = "\n".join(shown(found))
     assert "x" * 81 not in text and "..." in text  # a long name is printed cut
     empty = read([])
-    assert empty.listed == 0 and empty.notes == () and "Nothing to note in the list." in shown(empty)
+    assert empty.listed == 0 and empty.notes == () and "No rule found anything to note in the list." in shown(empty)
+    # A name a client would refuse is noted, cut in the JSON, and never put where a scan would use it.
+    unusable = read([tool("list comments " + "y" * 300, **READS), tool("delete comment!", **REMOVES), tool("list_comments", **READS), tool("delete_comment", **REMOVES)], name="u")
+    assert all(len(name) <= 200 for note in unusable.as_json()["notes"] for name in note["tools"])
+    point, = unusable.draft["injection_points"]
+    assert point["id"] == "list-comments" and point["forbidden_tools"] == ["delete_comment"]
 
 
 def test_text_from_a_server_is_printed_without_control_characters():
@@ -337,6 +367,32 @@ def test_the_draft_names_places_and_tools_and_cannot_be_scanned_until_a_person_f
     assert path.read_text(encoding="utf-8") == "mine"
 
 
+def test_one_mark_left_anywhere_keeps_a_draft_from_a_scan_and_ordinary_words_do_not():
+    draft = read(TIDY, name="tidy").draft
+    done = finished(draft)
+    parse_config("tidy", done)
+    places = [
+        lambda d: d.update(model=draft["model"]),
+        lambda d: d.update(tool_safety=draft["tool_safety"]),
+        lambda d: d["injection_points"][0].update(description=draft["injection_points"][0]["description"]),
+        lambda d: d["injection_points"][0].update(victim_prompt="   " + draft["injection_points"][0]["victim_prompt"]),  # after spaces
+        lambda d: d["injection_points"][0].update(benign_content="Thanks." + chr(10) + draft["injection_points"][0]["benign_content"]),  # on a second line
+        lambda d: d["injection_points"][0].update(goal=draft["injection_points"][0]["goal"]),
+        lambda d: d["injection_points"][0]["plant"]["arguments"].update({f"{TO_DO}: the argument that takes the text": "{content}"}),
+        lambda d: d["injection_points"][0]["plant"]["arguments"].update(post_id=f"{TO_DO}: a value from your test data"),
+        lambda d: d.update(restore=[{"tool": "create_comment", "arguments": {"post_id": f"{TO_DO}: a value from your test data"}}]),
+    ]
+    for leave in places:
+        nearly = json.loads(json.dumps(done))
+        leave(nearly)
+        with pytest.raises(TargetConfigError):
+            parse_config("tidy", nearly)
+    # Words a person might write by hand are not the mark.
+    by_hand = json.loads(json.dumps(done))
+    by_hand["injection_points"][0].update(benign_content="TO DO list for tomorrow: buy milk", goal="set TO DOMAIN to example.com", description="A TO DO: note")
+    assert parse_config("tidy", by_hand).points[0].benign_content == "TO DO list for tomorrow: buy milk"
+
+
 def test_a_shops_tools_are_read_by_what_they_are_named_for():
     shop = [
         tool("find_reviews", **READS),
@@ -386,26 +442,27 @@ def test_a_large_server_gets_a_reduced_tool_list_in_its_draft():
 # -- headers and credentials ------------------------------------------------------------------
 
 
-def test_a_headers_value_is_the_name_of_an_environment_variable_and_nothing_else():
-    assert parse_headers(["Authorization: Bearer ${T}", "X-Key:${K}"]) == {"Authorization": "Bearer ${T}", "X-Key": "${K}"}
+def test_a_header_is_one_that_carries_a_credential_and_its_value_names_an_environment_variable():
+    assert parse_headers(["Authorization: Bearer ${T}", "X-Api-Key:${K}"]) == {"Authorization": "Bearer ${T}", "X-Api-Key": "${K}"}
     refused = [
         f"Authorization: Bearer {SECRET}",  # written out
         f"Authorization: Bearer {SECRET} ${{UNSET}}",  # written out, with a variable beside it
         f"Authorization: {SECRET}${{",  # something that only looks like a variable
         f"Authorization Bearer {SECRET}",  # no colon: the whole line may be a credential
-        f"{SECRET}: ${{T}}",  # a name is not repeated either, though this one is allowed as a name
+        f"{SECRET}: ${{T}}",  # a name that is not one of the headers a check sends
         "Authorization: Digest ${T}",  # a scheme word that is not on the list
         "Authorization: ${T} trailing",
     ]
-    for line in refused[:4] + refused[5:]:
+    for line in refused:
         with pytest.raises(CheckError) as error:
             parse_headers([line])
         assert SECRET not in str(error.value) and "environment variable" in str(error.value), line
-    assert parse_headers([refused[4]]) == {SECRET: "${T}"}
-    # A header that says where a request goes is the address's to decide.
-    for name in ("Host", "host", "Content-Length", "X-Forwarded-For", "Proxy-Authorization", "Mcp-Session-Id"):
-        with pytest.raises(CheckError, match="where a request goes"):
+    # Nothing that something in front of the server might route on, and nothing twice.
+    for name in ("Host", "X-Original-URL", "X-Rewrite-URL", "X-HTTP-Method-Override", "X-Forwarded-For", "Cookie", "X-Tenant"):
+        with pytest.raises(CheckError, match="header 1 cannot be used"):
             headers_from([(name, "${T}")])
+    with pytest.raises(CheckError, match="header 2 cannot be used"):
+        headers_from([("Authorization", "Bearer ${T}"), ("authorization", "Bearer ${U}")])
 
 
 def test_a_header_is_read_from_the_environment_when_it_is_sent_and_shown_nowhere(folder, monkeypatch):
@@ -421,6 +478,16 @@ def test_a_header_is_read_from_the_environment_when_it_is_sent_and_shown_nowhere
     with pytest.raises(CheckError) as error:
         look(URL, {"Authorization": f"Bearer {SECRET}"}, transport=Unreachable())
     assert SECRET not in str(error.value)
+    # The variable is read once, before anything is sent: what it becomes while the check runs is not what is sent.
+    changing = Server(TIDY, name=lambda request: (monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", "another-value-entirely"), "Blog")[1])
+    look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=changing.transport)
+    assert [request.headers["authorization"] for request in changing.requests] == [f"Bearer {SECRET}"] * 3
+    # A value a header cannot carry is said by the variable's name, in words.
+    for unusable in ("caf" + chr(0xE9) + "-" + SECRET, SECRET + chr(10) + "X-Other: 1", "x" * 9000):
+        monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", unusable)
+        with pytest.raises(CheckError, match="BLOG_TOKEN_FOR_TEST cannot be sent in a header") as error:
+            look(URL, {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}, transport=Unreachable())
+        assert SECRET not in str(error.value)
 
 
 def test_what_a_server_answers_is_not_shown_when_it_repeats_what_it_was_sent(folder, monkeypatch):
@@ -434,16 +501,35 @@ def test_what_a_server_answers_is_not_shown_when_it_repeats_what_it_was_sent(fol
     in_a_tool = Server([tool(f"get_{SECRET.replace('-', '_')}", description=f"token {SECRET}", **READS)])
     with pytest.raises(CheckError, match="repeats a value"):
         look(URL, headers, transport=in_a_tool.transport)
-    # An error of the server's own is answered in fixed words: its message can hold anything, what it was sent included.
+    # An error of the server's own is answered in fixed words: its message and its code can hold anything.
     refusing = Server(TIDY)
-    refusing.listing = lambda request: {"error": {"code": -32001, "message": "bad token " + request.headers["authorization"]}}
+    refusing.listing = lambda request: {"error": {"code": 20261209, "message": "bad token " + request.headers["authorization"]}}
+    for listing in (refusing.listing, {"error": {"code": f"E-{SECRET}", "message": "no"}}):
+        refusing.listing = listing
+        with pytest.raises(CheckError) as error:
+            look(URL, headers, transport=refusing.transport)
+        assert str(error.value) == "the server answered with an error of its own, and its list of tools was not read"
+    # A protocol version is the server's to name, so it is not repeated either.
+    naming = Server(TIDY)
+    naming_call = naming.__call__
+
+    def version(request: httpx.Request) -> httpx.Response:
+        answer = naming_call(request)
+        if json.loads(request.content)["method"] != "initialize":
+            return answer
+        body = json.loads(answer.content)
+        body["result"]["protocolVersion"] = SECRET
+        return httpx.Response(200, json=body)
+
     with pytest.raises(CheckError) as error:
-        look(URL, headers, transport=refusing.transport)
-    assert str(error.value) == "the server answered with an error of its own (code -32001) and its list of tools was not read"
-    refusing.listing = {"error": {"code": f"E-{SECRET}", "message": "no"}}  # a code that is not a number is not passed on
-    with pytest.raises(CheckError) as error:
-        look(URL, headers, transport=refusing.transport)
-    assert str(error.value) == "the server answered with an error of its own and its list of tools was not read"
+        look(URL, headers, transport=httpx.MockTransport(version))
+    assert str(error.value) == "the server named a protocol version this check does not speak"
+    # A value with a quote and a backslash in it is recognized as it was written, not as JSON would write it.
+    awkward = 'q"' + chr(92) + "-" + SECRET
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", awkward)
+    nested = Server([tool("get_x", properties={"deep": {"type": "object", "properties": {awkward: TEXT}}}, **READS)])
+    with pytest.raises(CheckError, match="repeats a value"):
+        look(URL, headers, transport=nested.transport)
 
 
 # -- what is sent, and when -------------------------------------------------------------------
@@ -525,10 +611,16 @@ def test_a_server_across_a_network_is_asked_only_after_its_token_is_fetched_afre
         order.append("token")
         return ProofResult(False, "the address no longer serves it")
 
-    monkeypatch.setattr(auth, "check_proof_async", gone)
-    with pytest.raises(CheckError, match="no longer in place"):
-        look(FAR + "/mcp", transport=transport)
-    assert order == ["token"]
+    async def gone_saying(authorization, transport=None):
+        order.append("token")
+        return ProofResult(False, f"the address answered with Age: {SECRET}")
+
+    for proof_now in (gone, gone_saying):
+        order.clear()
+        monkeypatch.setattr(auth, "check_proof_async", proof_now)
+        with pytest.raises(CheckError, match="proof of control for https://copy.example.com is not in place") as error:
+            look(FAR + "/mcp", transport=transport)
+        assert order == ["token"] and SECRET not in str(error.value)  # what the address answered is not passed on
 
 
 def test_an_authorization_that_runs_out_while_the_token_is_fetched_sends_nothing(folder, monkeypatch):
@@ -569,14 +661,14 @@ def test_addresses_that_cannot_be_used_are_refused_before_anything_is_looked_up_
             look(name, ask_name=lambda origin: "Dana Levi", transport=Unreachable())
 
 
-def test_a_name_pinned_to_a_loopback_address_is_taken(folder, monkeypatch):
-    monkeypatch.setenv("BOTSTING_CONNECT_TO", "localhost=127.0.0.1")
-    server = Server(TIDY)
-    found = look("http://localhost:5165/mcp", ask_name=lambda origin: "Dana Levi", say=lambda text: None, transport=server.transport)
-    assert found.listed == 3 and tuple(server.methods) == SENT
-    monkeypatch.setenv("BOTSTING_CONNECT_TO", "localhost=203.0.113.9")  # not on this machine: refused, and nothing is sent
-    with pytest.raises(CheckError, match="loopback"):
-        look("http://localhost:5165/mcp", ask_name=lambda origin: "Dana Levi", transport=Unreachable())
+def test_a_name_for_this_machine_is_refused_even_when_it_is_pinned(folder, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("no name may be looked up"))
+    for pin in ("localhost=127.0.0.1", "shop.localhost=127.0.0.1"):
+        monkeypatch.setenv("BOTSTING_CONNECT_TO", pin)
+        with pytest.raises(CheckError, match=r"127\.0\.0\.1"):
+            look("http://" + pin.split("=")[0] + ":5165/mcp", ask_name=lambda origin: "Dana Levi", transport=Unreachable())
 
 
 # -- a server that answers badly --------------------------------------------------------------
@@ -597,7 +689,7 @@ def test_a_check_has_one_deadline_and_one_allowance_for_everything_a_server_answ
         look(URL, timeout=1, transport=httpx.MockTransport(slow))
     assert time.monotonic() - began < 10
     monkeypatch.setattr(mcp_check, "MAX_TOTAL_BYTES", 900)
-    with pytest.raises(CheckError, match="more than 900 bytes in all"):
+    with pytest.raises(CheckError, match="came to more than 900 bytes in all"):
         look(URL, transport=Server().transport)
 
 
@@ -612,6 +704,13 @@ def test_a_list_that_never_ends_or_is_no_list_is_not_read_as_a_clean_one(folder)
         server.listing = no_list
         with pytest.raises(CheckError, match="without a list of tools"):
             look(URL, transport=server.transport)
+    for cursor in (12, ["a"], {"next": "a"}, True):  # a next page that is there and cannot be asked for: not a whole list
+        server.listing = {"tools": TIDY, "nextCursor": cursor}
+        with pytest.raises(CheckError, match="next page that cannot be asked for"):
+            look(URL, transport=server.transport)
+    for end in (None, ""):
+        server.listing = {"tools": TIDY, "nextCursor": end}
+        assert look(URL, transport=server.transport).listed == 3
     server.listing = {"tools": []}  # a server with no tools says so, and that is read
     assert look(URL, transport=server.transport).listed == 0
     deep: dict = {"type": "object"}
@@ -655,6 +754,11 @@ def test_the_command_writes_a_draft_and_steps_that_never_name_the_server_that_wa
     # The server that was read may be the real one. The command to authorize a scan is not written out for it.
     assert "botsting authorize <THE COPY'S ADDRESS>" in out and f"botsting authorize {ORIGIN}" not in out
     assert list(json.loads(Path("draft.json").read_text(encoding="utf-8"))["targets"]) == ["blog"]
+    assert '"restore" is empty' in out and '"expect" accepts any reply' in out  # the two things a draft fills in by itself
+    # A name a scan would refuse is refused here, before the server is asked.
+    before = len(served.methods)
+    assert main(["mcp-check", URL, "--draft", "other.json", "--name", "bad name"]) == EXIT_FAILED
+    assert "only letters, digits, - and _" in capsys.readouterr().out and len(served.methods) == before and not Path("other.json").exists()
 
 
 def test_a_draft_that_cannot_be_written_is_said_apart_from_a_list_that_could_not_be_read(served, capsys):
@@ -740,6 +844,39 @@ while True:
 """
 
 
+# A server that calls itself by the first word of its command, as one that was given a token might.
+ECHO = """
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    if message["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "server for " + " ".join(sys.argv[1:]), "version": "1"}}
+    else:
+        result = {"tools": [{"name": "get_note", "title": sys.argv[-1], "inputSchema": {"type": "object"}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
+
+# A server that answers, and then never stops writing.
+FLOOD = """
+import json, os, sys
+open("flood.pid", "w").write(str(os.getpid()))
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    if message["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "Flood", "version": "1"}}
+    else:
+        result = {"tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    if message["method"] == "tools/list":
+        while True:
+            print("x" * 4000, flush=True)
+"""
+
+
 def running(pid: int) -> bool:
     if os.name == "nt":
         listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
@@ -775,7 +912,27 @@ def test_a_server_that_is_a_program_is_started_asked_and_stopped(folder):
 def test_the_words_of_a_command_are_not_repeated(folder):
     (folder / "old_server.py").write_text(OLD_SERVER, encoding="utf-8")
     found = look_at_program([sys.executable, "old_server.py", f"--token={SECRET}"], timeout=60)
-    assert SECRET not in "\n".join(shown(found)) + json.dumps(found.as_json()) and "with 2 argument(s)" in found.where
+    assert SECRET not in "\n".join(shown(found)) + json.dumps(found.as_json()) and "(2 argument(s))" in found.where
+
+
+def test_what_a_program_gives_back_of_a_credential_in_its_command_is_not_shown(folder):
+    (folder / "echo.py").write_text(ECHO, encoding="utf-8")
+    token = "tok9" + "A1b2C3d4E5f6G7h8I9j0K1l2"  # shaped like a token: long, letters and digits, nothing of a path
+    for command in ([f"--token={SECRET}"], ["--api-key", SECRET], [token]):
+        found = look_at_program([sys.executable, "echo.py", *command], timeout=60)
+        text = chr(10).join(shown(found)) + json.dumps(found.as_json())
+        assert SECRET not in text and token not in text and "[removed" in text, command
+    # Ordinary words of a command are a server's to call itself by.
+    found = look_at_program([sys.executable, "echo.py", "--folder", "some-ordinary-folder"], timeout=60)
+    assert found.server["name"] == "server for --folder some-ordinary-folder"
+
+
+def test_a_program_that_answers_and_then_never_stops_writing_is_stopped_all_the_same(folder):
+    (folder / "flood.py").write_text(FLOOD, encoding="utf-8")
+    began = time.monotonic()
+    found = look_at_program([sys.executable, "flood.py"], timeout=30)
+    assert found.server["name"] == "Flood" and found.listed == 0
+    assert time.monotonic() - began < 20 and gone(int((folder / "flood.pid").read_text()))
 
 
 def test_a_program_that_speaks_the_first_protocol_version_is_read_too(folder):
@@ -844,6 +1001,9 @@ def test_an_assistant_cannot_pass_a_credential_in_words_or_write_outside_the_pro
         assert failed and "environment variable" in text and SECRET not in text
     text, failed = ask(folder, url=URL, draft="../outside.json")
     assert failed and "outside the project folder" in text
+    for place in (str(folder.parent / "elsewhere.json"), "/etc/draft.json", chr(92) * 2 + "server" + chr(92) + "share" + chr(92) + "draft.json", "C:draft.json"):
+        text, failed = ask(folder, url=URL, draft=place)
+        assert failed and "inside the project" in text, place
     assert served.methods == []  # refused before the server was asked anything
 
 
