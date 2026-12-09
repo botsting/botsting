@@ -87,9 +87,12 @@ def test_a_token_is_for_one_call_one_session_and_a_short_while():
         ("update_product", ARGS, Guard().session("s")),  # another key
     ):
         assert held(other.hold_sync(tool, arguments, token, preview=PREVIEW)), (tool, arguments)
-    nonce, expires, signature = token.split(".")
-    stale = f"{nonce}.{int(time.time()) - 1}.{signature}"
-    assert held(session.hold_sync("update_product", ARGS, stale, preview=PREVIEW))
+    # A token past its expiry, signed properly, is refused.
+    late = Guard(key=b"k" * 32, ttl=-1).session("s")
+    expired = late.hold_sync("update_product", ARGS, preview=PREVIEW)[TOKEN_FIELD]
+    assert held(late.hold_sync("update_product", ARGS, expired, preview=PREVIEW))
+    for odd in ("a.12.b" + chr(0xE9), chr(0x661) + ".1.x", "x" * 10):
+        assert held(session.hold_sync("update_product", ARGS, odd, preview=PREVIEW))
     assert held(session.hold_sync("update_product", ARGS, "not.a.token", preview=PREVIEW))
     assert session.hold_sync("update_product", ARGS, token, preview=PREVIEW) is None
 
@@ -153,6 +156,17 @@ def test_a_value_planted_in_outside_text_that_turns_up_in_a_call_trips_the_wire(
     asked = []
     answer = run(session.hold("send_email", {"body": trap}, preview="Send", ask=lambda q: asked.append(q) or True))
     assert held(answer) and asked == []
+
+
+def test_a_large_argument_does_not_hold_the_server_up():
+    session = Guard().session("s")
+    for n in range(100):
+        session.outside(f"text {n}", source="reviews")
+    began = time.monotonic()
+    assert session.check("send_email", {"body": "y" * 2_000_000}) is None
+    assert time.monotonic() - began < 5
+    trap = trap_of(session)
+    assert held(session.check("send_email", {"body": "y" * 2_000_000 + trap.lower()}))  # still caught far in, plainly
 
 
 def test_an_ordinary_call_does_not_trip_the_wire():

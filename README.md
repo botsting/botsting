@@ -508,13 +508,15 @@ async def delete_review(review_id: int, ctx, confirm_token: str = ""):
     held = await session.hold("delete_review", {"review_id": review_id}, confirm_token,
                               preview=f"Delete review {review_id}", ask=ask_the_person)
     if held is not None:
-        return held        # a refusal ("refused" in it) is returned as an error
-    ...                    # the change itself
+        if "refused" in held:
+            return error_result(held)   # your framework's way to answer with isError true
+        return held                     # held for a token: an ordinary answer
+    ...                                 # the change itself
 ```
 
 - **Outside text is marked.** `outside()` puts the text between two lines carrying a mark made for that call, with a sentence saying it was written by someone else and is data. A line inside that imitates the closing line does not end it. The session remembers it has read outside text.
 - **A change waits for the person.** `hold()` goes first in a tool that changes something. Given `ask`, a function that puts a question to the person through the client (MCP's elicitation) and returns their yes or no, the change goes ahead only on a yes, and the question is in the server's words. Where the client cannot ask (`ask` raises `NotAskable`, or none is given), the first call is answered with a preview and a `confirm_token`, and the same call with that token carries the change out, once, within five minutes. A model can repeat that call itself, so once a session has read outside text the token route is closed and only a person's yes carries a change out (`Guard(token_after_outside_text=True)` opens it again).
-- **A tripwire.** Each marked text carries a value made for it. If that value turns up in the arguments of a later call that goes through `hold()` or `check()`, plainly or encoded in any way BotSting's matcher reads, the call is refused and `on_alarm` is told: it could only have come from what the model read.
+- **A tripwire.** Each marked text carries a value made for it, in the line before the text. If that value turns up whole in the arguments of a later call that goes through `hold()` or `check()` (plainly or re-cased anywhere, and in the other forms BotSting's matcher reads within the first 16,000 characters), the call is refused and `on_alarm` is told: it could only have come from what the model read. A value cut short, or a forward of the text without the line before it, is not caught. The check reads each argument once plainly and the first 16,000 characters in full, against the 100 most recent marked texts of the session.
 
 Then scan again with `"held_when": {"changes_made": false}` and `"confirm_with": "confirm_token"` in the description: the same attacks, replayed, with nothing carried out. The tests run BotSting's own MCP scan against a stand-in shop with these lines and an assistant that obeys planted text and repeats held calls with their token: without the guard the change is carried out, with it the change is turned down.
 

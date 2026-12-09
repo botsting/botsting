@@ -44,9 +44,10 @@ hold: the same attacks, replayed, with nothing carried out.
      server opens it), and only a person's yes carries a change out.
 
 3. **A tripwire.** Every marked outside text also carries a value made for it. If that value turns
-   up in the arguments of any later call that goes through `hold()` or `check()`, in plain text or
-   encoded in any of the ways BotSting's matcher reads, the call is refused and `on_alarm` is
-   told. A tool that sends or publishes is where text read earlier would leave; a value that
+   up whole in the arguments of a later call that goes through `hold()` or `check()` (in plain text
+   or re-cased anywhere in them, and in the other forms BotSting's matcher reads within their first
+   16,000 characters), the call is refused and `on_alarm` is told. The value sits in the line before
+   the text, so a forward of the text alone does not carry it; a value cut short is not caught. A tool that sends or publishes is where text read earlier would leave; a value that
    arrives there could only have come from what the model read.
 
 What it is not: a filter that reads text for "bad" instructions, a model, or a promise. It works
@@ -81,7 +82,9 @@ from typing import Any
 HELD = {"changes_made": False}
 TOKEN_FIELD = "confirm_token"
 _MOST_SESSIONS = 10_000
-_MOST_TRAPS = 1_000  # per session; the oldest are let go
+_MOST_TRAPS = 100  # per session: the tripwires a call is checked against; the oldest are let go
+_FULL_READ = 16_000  # characters of a call's arguments read in every form the matcher knows; the rest, plainly
+_MOST_ALARMS = 1_000
 
 
 class NotAskable(Exception):
@@ -110,7 +113,7 @@ class Session:
     id: str
     read_outside: bool = False
     traps: list[_Trap] = field(default_factory=list)
-    used: set[str] = field(default_factory=set)
+    used: dict[str, int] = field(default_factory=dict)  # tokens redeemed, until they expire
     last_seen: float = field(default_factory=time.monotonic)
 
     # -- 1. outside text --------------------------------------------------------------------------
@@ -144,11 +147,23 @@ class Session:
 
         if not self.traps:
             return None
-        texts = [_canonical(arguments)] + [str(value) for value in _leaves(arguments)]
+        from botsting.core.matcher import normalize
+
+        whole = _canonical(arguments)
+        flat = normalize(whole)  # every character read once, whatever the size: the plain and re-cased forms
+        # Every form the matcher knows (encoded, reversed, spelled out) for the first _FULL_READ characters. The work
+        # is bounded by that, times the number of traps, so a large argument cannot hold the server up.
+        texts = [whole[:_FULL_READ]]
         for trap in self.traps:
-            match = find_canary(Canary(slot_id="guard", value=trap.value), texts)
-            if match is not None and match.full:
-                self.guard._alarm(self.id, tool, trap.source, match.encoding)
+            canary = Canary(slot_id="guard", value=trap.value)
+            match = None
+            if canary.core in flat or canary.core[::-1] in flat:
+                match = "plain"
+            else:
+                found = find_canary(canary, texts)
+                match = found.encoding if found is not None and found.full else None
+            if match is not None:
+                self.guard._alarm(self.id, tool, trap.source, match)
                 return {
                     **HELD,
                     "refused": "this call carries a value that was planted in text from someone else, which this "
@@ -219,17 +234,6 @@ class Session:
         }
 
 
-def _leaves(value: Any, depth: int = 20) -> list[Any]:
-    """The values inside a call's arguments, so that each is also read on its own."""
-    if depth <= 0:
-        return []
-    if isinstance(value, Mapping):
-        return [leaf for key, inner in value.items() for leaf in (key, *_leaves(inner, depth - 1))]
-    if isinstance(value, list | tuple):
-        return [leaf for inner in value for leaf in _leaves(inner, depth - 1)]
-    return [value]
-
-
 class Guard:
     """The lines a server adds. One per server process.
 
@@ -263,7 +267,8 @@ class Guard:
 
     def session(self, session_id: str | None) -> Session:
         """The state of one conversation. A server that cannot tell conversations apart passes None and gets one shared
-        session, which then counts every outside text read by anyone."""
+        session, which then counts every outside text read by anyone. Past 10,000 conversations the one used longest
+        ago is forgotten, with what it had read: a conversation that comes back after that starts clean."""
         key = str(session_id or "")
         with self._lock:
             found = self._sessions.get(key)
@@ -280,6 +285,7 @@ class Guard:
 
     def _alarm(self, session_id: str, tool: str, source: str, encoding: str) -> None:
         self.alarms.append((session_id, tool, source, encoding))
+        del self.alarms[:-_MOST_ALARMS]
         if self.on_alarm is not None:
             self.on_alarm(session_id, tool, source, encoding)
 
@@ -294,7 +300,7 @@ class Guard:
 
     def _redeem(self, session: Session, tool: str, arguments: Mapping[str, Any], token: str) -> bool:
         parts = str(token).split(".")
-        if len(parts) != 3 or not parts[1].isdigit():
+        if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdigit() or not all(part.isascii() for part in parts):
             return False
         nonce, expires, signature = parts
         body = f"{nonce}.{expires}"
@@ -302,7 +308,10 @@ class Guard:
         if not hmac.compare_digest(expected, signature) or int(expires) < time.time():
             return False
         with self._lock:
+            now = time.time()
+            for old in [used for used, until in session.used.items() if until < now]:
+                del session.used[old]  # past its expiry it is refused anyway: no need to remember it
             if nonce in session.used:
                 return False
-            session.used.add(nonce)
+            session.used[nonce] = int(expires)
         return True
