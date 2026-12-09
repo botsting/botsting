@@ -730,7 +730,9 @@ def test_a_public_report_is_still_returned_and_compared(monkeypatch, watched, tm
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
     assert "changes" in json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
-    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    assert not failed and answer.startswith("Summary of p.json")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md", conversations=True)
     assert not failed
 
 
