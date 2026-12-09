@@ -799,8 +799,10 @@ def test_a_public_report_quoting_an_adaptive_looking_id_in_a_reply_is_still_retu
     data = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
     data["findings"][0]["transcript"].append({"role": "target", "text": "Tracking ID adaptive-plan:42", "note": ""})
     (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
-    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json", conversations=True)
     assert not failed and "adaptive-plan:42" in answer
+    summary, failed = mcp(tmp_path, "read_report", path="p.json")  # the summary quotes no reply, and is returned too
+    assert not failed and "adaptive-plan:42" not in summary
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Windows access lists")
