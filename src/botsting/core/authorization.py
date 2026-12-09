@@ -367,7 +367,7 @@ async def check_proof_async(
                 if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
                     return ProofResult(False, f"{url} was served in a compressed form; serve it as plain text")
                 age = response.headers.get("age", "0").strip()
-                if not (age.isascii() and age.isdigit() and len(age) <= 12) or int(age) > 0:
+                if not (age.isascii() and age.isdigit()) or age.strip("0"):  # only a zero, however it is written, is fresh
                     # A cache answered, so the token may already have been taken down at the origin. (What the header
                     # said is not repeated: it is the address's own text.)
                     return ProofResult(False, f"{url} was answered from a cache, or its Age header cannot be read; serve it uncached")

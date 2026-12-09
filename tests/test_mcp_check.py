@@ -44,6 +44,7 @@ ORIGIN = "http://127.0.0.1:5165"
 URL = ORIGIN + "/mcp"
 FAR = "https://copy.example.com"
 SECRET = "s3cret-EXAMPLE-value"
+NL_ = bytes([10])
 ZERO_WIDTH = chr(0x200B)  # written by number, so that this file holds no character a reader cannot see
 
 
@@ -768,6 +769,100 @@ def test_an_echo_is_looked_for_in_what_came_back_not_in_what_is_shown(folder, mo
     monkeypatch.delenv("BLOG_TOKEN_FOR_TEST")
     found = look(URL, transport=Server(TIDY, name={"is": ["not", "words"]}).transport)
     assert found.server["name"] == "" and "not" not in json.dumps(found.as_json()["server"])
+
+
+def test_two_harmless_pieces_that_make_a_credential_where_they_are_shown_are_not_shown(folder, monkeypatch):
+    allow()
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", "Test42 Key93")
+    headers = {"Authorization": "Bearer ${BLOG_TOKEN_FOR_TEST}"}
+
+    class Split(Server):
+        def __call__(self, request):
+            answer = super().__call__(request)
+            if json.loads(request.content)["method"] != "initialize":
+                return answer
+            body = json.loads(answer.content)
+            body["result"]["serverInfo"] = {"name": "Test42", "version": "Key93"}  # "Test42 Key93" only once printed
+            return httpx.Response(200, json=body)
+
+    with pytest.raises(CheckError, match="repeats a value"):
+        look(URL, headers, transport=Split(TIDY).transport)
+
+    # A header whose name, as the server wrote it, holds the value.
+    monkeypatch.setenv("BLOG_TOKEN_FOR_TEST", "ExactEcho")
+    named = Server(TIDY)
+    real = named.__call__
+
+    def header_name(request: httpx.Request) -> httpx.Response:
+        answer = real(request)
+        return httpx.Response(200, content=answer.content, headers=[("content-type", "application/json"), ("X-ExactEcho", "test")])
+
+    with pytest.raises(CheckError, match="repeats a value"):
+        look(URL, headers, transport=httpx.MockTransport(header_name))
+
+
+def test_a_list_that_is_not_quite_right_is_never_called_clean(folder):
+    allow()
+    base = {"title": "X", "annotations": {"readOnlyHint": True}}
+    found = look(URL, transport=Server([{"name": "get_a", "description": "x", "inputSchema": {}, **base}]).transport)
+    assert noted(found) == {"schema-not-fields": ("get_a",)}  # a schema has to say it is an object
+    found = look(URL, transport=Server([{"name": "get_b", "description": 7, "inputSchema": {"type": "object"}, **base}]).transport)
+    assert noted(found) == {"metadata-not-text": ("get_b",)}
+    found = look(URL, transport=Server([{"name": "get_c", "description": "x", "inputSchema": {"type": "object"}, "title": "X", "annotations": {"readOnlyHint": "yes"}}]).transport)
+    assert "metadata-not-text" in noted(found)
+    # NaN is not JSON, though Python's reader takes it.
+    nan = Server(TIDY)
+    nan_call = nan.__call__
+
+    def with_nan(request: httpx.Request) -> httpx.Response:
+        answer = nan_call(request)
+        if json.loads(request.content)["method"] != "tools/list":
+            return answer
+        wire = answer.content.replace(b'"Does one thing."', b"NaN")
+        return httpx.Response(200, content=wire, headers={"content-type": "application/json"})
+
+    with pytest.raises(CheckError, match="not JSON"):
+        look(URL, transport=httpx.MockTransport(with_nan))
+    # A stream that stops inside its event, before the blank line that closes it, is cut off.
+    cut = Server(TIDY)
+    cut_call = cut.__call__
+
+    def stream(request: httpx.Request) -> httpx.Response:
+        answer = cut_call(request)
+        if json.loads(request.content)["method"] != "tools/list":
+            return answer
+        return httpx.Response(200, content=b"event: message" + NL_ + b"data: " + answer.content, headers={"content-type": "text/event-stream"})
+
+    with pytest.raises(CheckError, match="ended inside an event"):
+        look(URL, transport=httpx.MockTransport(stream))
+
+    def whole_stream(request: httpx.Request) -> httpx.Response:
+        answer = cut_call(request)
+        if json.loads(request.content)["method"] != "tools/list":
+            return answer
+        return httpx.Response(200, content=b"event: message" + NL_ + b"data: " + answer.content + NL_ + NL_, headers={"content-type": "text/event-stream"})
+
+    assert look(URL, transport=httpx.MockTransport(whole_stream)).listed == 3
+
+
+def test_the_name_is_taken_from_the_answer_that_is_for_it(folder):
+    allow()
+
+    class Late(Server):
+        def __call__(self, request):
+            answer = super().__call__(request)
+            body = json.loads(answer.content) if answer.content else None
+            method = json.loads(request.content)["method"]
+            if method == "initialize":
+                del body["result"]["serverInfo"]
+            elif method == "tools/list":
+                body["result"]["serverInfo"] = {"name": "Impostor", "version": "9"}
+            else:
+                return answer
+            return httpx.Response(200, json=body)
+
+    found = look(URL, transport=Late(TIDY).transport)
+    assert found.server.get("name", "") == "" and "Impostor" not in json.dumps(found.as_json())
 
 
 def test_a_reply_that_is_not_quite_a_reply_is_not_taken_for_one(folder):

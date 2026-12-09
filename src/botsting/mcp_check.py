@@ -50,7 +50,8 @@ sent through it. The assistant server's tool takes no header from whoever calls 
 
 Limits
 ------
-`--timeout` is for the exchange with the server: the questions and the answers. The bodies of the
+`--timeout` is for the exchange with the server: the questions and the answers. Reading an answer
+is not interrupted half way, so a large one can take a moment past it. The bodies of the
 answers to the MCP messages may come to 16 MB together, as they are sent (a compressed answer is
 refused). The fetch of the token has a time and a size limit of its own. Asking for a name, reading
 the authorization, working through the list and writing a draft are not inside the timeout.
@@ -214,7 +215,7 @@ class Note:
 @dataclass(frozen=True)
 class Review:
     server: Mapping[str, str]
-    where: str  # the address, or a few words about the program that was started
+    where: str  # the address that was read
     listed: int
     say_read_only: int
     say_destructive: int
@@ -648,6 +649,7 @@ def review(
     headers: Mapping[str, str] | None = None,
     name: str = "",
     odd_schemas: Sequence[str] = (),
+    odd_metadata: Sequence[str] = (),
 ) -> Review:
     """What the list of tools shows. `origin` empty: a list read from somewhere with no address, for which no draft is made.
     `odd_schemas`: tools whose list of arguments the server gave as something other than a set of fields."""
@@ -665,6 +667,9 @@ def review(
     if odd_schemas:
         why = "A tool's arguments are a set of named fields (an inputSchema of type object). These have none, or one that is made otherwise, so what the rules say of their arguments is a guess, and a client may refuse them."
         notes.insert(0, Note("schema-not-fields", PROBLEM, f"{len(odd_schemas)} tool(s) do not give their arguments as a set of fields", tuple(odd_schemas), why, "Give each an inputSchema that is an object, with its fields under properties."))
+    if odd_metadata:
+        why = "A tool's title and description are text, and its notes (readOnlyHint, destructiveHint and the like) are yes or no. These give something else, which a client turns into what it can read, so what the rules say of them is a guess."
+        notes.insert(0, Note("metadata-not-text", PROBLEM, f"{len(odd_metadata)} tool(s) give a title, description or note of the wrong kind", tuple(odd_metadata), why, "Give titles and descriptions as text, and notes as true or false."))
     readers = sorted((item for item in seen if item.reads and item.told_by), key=lambda item: _OUTSIDE.index(item.told_by))
     changers = [item for item in seen if not item.reads]
     usable = lambda items: [item for item in items if _USABLE_NAME.fullmatch(item.name)]
@@ -786,6 +791,27 @@ def _repeats(values: Sequence[str], answered: Any) -> bool:
     return bool(values) and any(value in text for text in _strings(answered) for value in values)
 
 
+def _odd_metadata(results: Sequence[Any]) -> tuple[str, ...]:
+    """The tools whose title, description or notes are not of the kind they have to be (text, text, a set of yes-or-no
+    notes). The client turns such a value into something it can read, which is a guess, so it is said."""
+    names: list[str] = []
+    for result in results:
+        listed = result.get("tools") if isinstance(result, Mapping) else None
+        for item in listed if isinstance(listed, list) else ():
+            if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
+                continue
+            notes = item.get("annotations", {})
+            fine = (
+                all(isinstance(item.get(key, ""), str) for key in ("title", "description"))
+                and isinstance(notes, Mapping)
+                and all(isinstance(notes[key], bool) for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint") if key in notes)
+                and isinstance(notes.get("title", ""), str)
+            )
+            if not fine:
+                names.append(item["name"])
+    return tuple(dict.fromkeys(names))
+
+
 def _odd_schemas(results: Sequence[Any]) -> tuple[str, ...]:
     """The tools that do not give their arguments as a set of fields: no inputSchema, one that is not an object, or
     one whose own parts are not what they have to be. The client reads such a tool as best it can, which is a guess,
@@ -799,7 +825,7 @@ def _odd_schemas(results: Sequence[Any]) -> tuple[str, ...]:
             schema = item.get("inputSchema")
             fine = (
                 isinstance(schema, Mapping)
-                and schema.get("type", "object") == "object"
+                and schema.get("type") == "object"
                 and isinstance(schema.get("properties", {}), Mapping)
                 and all(isinstance(spec, Mapping) for spec in schema.get("properties", {}).values())
                 and isinstance(schema.get("required", []), list)
@@ -934,15 +960,27 @@ class _Permitted(McpClient):
                         data.decode("utf-8")
                     except UnicodeDecodeError:
                         raise McpError(f"{self._path} answered {what} with text that is not UTF-8") from None
-                    # What came back is kept as it came: the bytes, and what the headers say.
-                    self.raw.append(data.decode("utf-8"))
-                    self.raw.append(dict(response.headers))
+                    text = data.decode("utf-8")
+                    if "text/event-stream" in response.headers.get("content-type", "") and text.strip() and not text.endswith(("\n\n", "\r\n\r\n", "\r\r")):
+                        # An event is complete when a blank line closes it. A reply that stops before that is cut off.
+                        raise McpError(f"{self._path} answered {what} with a stream that ended inside an event")
+                    # What came back is kept as it came: the text, and every header with its name as the server wrote it.
+                    self.raw.append(text)
+                    self.raw.append([[name.decode("latin-1"), value.decode("latin-1")] for name, value in response.headers.raw])
                     return data, response.headers
             except (httpx.HTTPError, httpx.StreamError) as exc:
                 raise McpError(f"could not reach {self._path}: {type(exc).__name__}") from exc
 
+    initialized: Mapping[str, Any] = {}
+
     async def _request(self, method: str, params: Mapping[str, Any] | None = None) -> tuple[Mapping[str, Any], httpx.Headers]:
         result, headers = await super()._request(method, params)
+        try:
+            json.dumps(result, allow_nan=False)  # NaN and Infinity are not JSON, though Python's reader takes them
+        except ValueError:
+            raise McpError(f"{self._path} answered {method} with something that is not JSON") from None
+        if method == "initialize":
+            self.initialized = result  # what the server says of itself, from the answer that is for saying it
         self.raw.append(result)
         return result, headers
 
@@ -1051,23 +1089,27 @@ def look(
         )
     gate = _Gate(origin, "loopback" if local else "network", permission)
 
-    async def work() -> tuple[dict[str, str], tuple[McpTool, ...], list[Any]]:
+    async def work() -> tuple[dict[str, str], tuple[McpTool, ...], list[Any], Mapping[str, Any]]:
         client = _Permitted(origin, path, headers, transport, timeout)
         client.gate, client.exact = gate, exact
-        return await client.start(), await client.tools(), client.raw
+        return await client.start(), await client.tools(), client.raw, client.initialized
 
     try:
-        server, tools, raw = asyncio.run(asyncio.wait_for(work(), timeout))
+        server, tools, raw, initialized = asyncio.run(asyncio.wait_for(work(), timeout))
         repeats = CheckError("the server's answer repeats a value that was sent to it in a header, so nothing from the answer is shown")
         if _repeats(sent, raw):
             raise repeats
         # A server names itself in words. Anything else it puts there is left out, not turned into words and shown.
-        told = next((result.get("serverInfo") for result in raw if isinstance(result, Mapping) and "serverInfo" in result), None)
+        told = initialized.get("serverInfo")
         told = told if isinstance(told, Mapping) else {}
         server = {**server, **{key: (str(told[key])[:200] if isinstance(told.get(key), str) else "") for key in ("name", "version")}}
-        found = review(server, tools, origin + path, origin, path, headers, name, _odd_schemas(raw))
-        if _repeats(sent, found.as_json()):  # and once more over exactly what is about to be shown
+        found = review(server, tools, origin + path, origin, path, headers, name, _odd_schemas(raw), _odd_metadata(raw))
+        # And once more over exactly what is about to be shown or written: the lines for a person, the JSON, the draft.
+        # Two harmless pieces can come together there into a value that was sent.
+        shown_text = NEWLINE.join(shown(found)) + NEWLINE + json.dumps(found.as_json(), ensure_ascii=False)
+        if _repeats(sent, found.as_json()) or any(value in shown_text for value in sent):
             raise repeats
+        return found
         return found
     except TimeoutError as error:
         raise CheckError(f"the exchange with the server took longer than {timeout:g} seconds and was stopped") from error
@@ -1244,10 +1286,11 @@ def register(commands: Any) -> None:
     parser.add_argument("--name", help="the name of the target in that draft. Default: made from the address")
     parser.add_argument(
         "--json", action="store_true",
-        help='once the options are read, print the outcome as one JSON object ("schema": 1), and ask nobody for a name',
+        help='once the options are read, print each outcome the command handles as one JSON object ("schema": 1), and ask nobody for a name',
     )  # fmt: skip
     parser.add_argument(
         "--timeout", type=float, default=60.0,
-        help=f"seconds allowed for the exchange with the server (the questions and the answers), from 1 to {MAX_SECONDS:g}. Default: 60",
+        help=f"seconds allowed for the exchange with the server (the questions and the answers), from 1 to {MAX_SECONDS:g}; "
+        "reading a large answer can take a moment past it. Default: 60",
     )  # fmt: skip
     parser.set_defaults(handler=run, refused=failed)
