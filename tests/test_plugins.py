@@ -730,7 +730,9 @@ def test_a_public_report_is_still_returned_and_compared(monkeypatch, watched, tm
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json", "--markdown", "p.md"])
     main(["scan", "--target", "toy:vulnerable", "--replays", "1", "--out", "p.json"])
     assert "changes" in json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
-    answer, failed = mcp(tmp_path, "read_report", path="p.md")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    assert not failed and answer.startswith("Summary of p.json")
+    answer, failed = mcp(tmp_path, "read_report", path="p.md", conversations=True)
     assert not failed
 
 
@@ -799,8 +801,10 @@ def test_a_public_report_quoting_an_adaptive_looking_id_in_a_reply_is_still_retu
     data = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
     data["findings"][0]["transcript"].append({"role": "target", "text": "Tracking ID adaptive-plan:42", "note": ""})
     (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
-    answer, failed = mcp(tmp_path, "read_report", path="p.json")
+    answer, failed = mcp(tmp_path, "read_report", path="p.json", conversations=True)
     assert not failed and "adaptive-plan:42" in answer
+    summary, failed = mcp(tmp_path, "read_report", path="p.json")  # the summary quotes no reply, and is returned too
+    assert not failed and "adaptive-plan:42" not in summary
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Windows access lists")

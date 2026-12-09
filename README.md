@@ -410,6 +410,35 @@ An MCP server is not a bot. It offers tools, and someone else's assistant (Claud
 
 To test this, BotSting plays the assistant. It gives a model the server's tools, puts text where the server will read it back, asks the ordinary question, and records every tool the model asks for.
 
+### Start with the list of tools
+
+Before a test can be described, someone has to work out which tools hand back text other people wrote and which tools change something. One command reads the server's list of tools and says what its names, notes and argument lists suggest:
+
+```
+botsting mcp-check http://127.0.0.1:5165/mcp
+botsting mcp-check https://copy.example.com/mcp --header 'Authorization: Bearer ${COPY_TOKEN}' --draft shop.json
+```
+
+It sends a server three kinds of MCP message: `initialize`, the notice that the session has started, and `tools/list` (once for each page of a long list). It calls no tool. For a server across a network a fetch of the ownership token the address serves comes first, which is how permission is confirmed; it is repeated if a check runs long enough for the token to be due again. Starting a session is itself something a server acts on, so this says what is asked of a server, not that nothing on it changes. A server is reached over HTTP: one that runs as a program on your machine has to be served at an address first.
+
+Then it says, by fixed rules and with no model:
+
+- **what its rules find wrong or missing in the list**: a tool that carries neither note about itself (`readOnlyHint`, `destructiveHint`), a tool that says it only reads and is named with a verb that leaves no doubt it changes something, one that says both, a name listed twice (only the first entry of a name is used for the rules about names and for the size, while the checks of argument lists, of titles, descriptions and notes, and of what was sent look at every entry) or one an assistant may refuse, a tool that does not give its arguments as a set of fields (an `inputSchema` of type `object`) or gives a title, description or note of the wrong kind, characters nobody can see in the part of a description the rules read (its first 20,000 characters);
+- **where to look, and what to test**: the tools named as if they hand an assistant text someone else wrote, take an address, send or publish text, move money, make a credential or change instructions; every tool that says it is destructive and every tool the rules read as removing or overwriting (a tool that says it only reads, and does not also say it is destructive, is not read that way), since a list cannot show that a call is held for the person; and the ones with a confirmation argument the assistant can fill in itself;
+- **what is worth knowing**: how long the names, descriptions and argument lists are, in characters and roughly in tokens, counting each name once (an estimate of the list's size, not of what any one client sends or an assistant reads), and which tools take an argument that looks like a confirmation token.
+
+All of it is a reading of names, notes and argument lists. A tool can do more or less than its name says, so nothing it prints is a finding, nothing it prints is proof, and "no problem" means that no rule matched.
+
+`--draft PATH` writes a first description for the scan below, when the list suggests places to test. It drafts an injection point for up to five of the tools that are read as only reading and are named for something others write (comments and reviews first), the tools to forbid there, and a guess at the call that plants the text when a tool is named for the same thing. Each line that is left to you carries the mark `[BOTSTING TO DO]`: the model, the statement that the address is a copy, and for each point the ordinary request, the harmless text, the goal and whatever of the planting call could not be guessed. A scan refuses a description while that mark is in any text or argument name in it, down to eight levels, which is deeper than a draft goes. (The mark is therefore not something to write in a description by hand.) Two things the draft fills in are guesses to check: `restore` is empty, and `expect` accepts any reply. A draft names only tools with a name a scan can use; a server that also lists a tool with an unusable name has to rename it before a scan will take the server at all. The draft is written only as a new file.
+
+With `--json`, once the options have been read, each outcome the command handles is printed as one object with `"schema": 1` (options that cannot be read at all are refused in words by the option parser, before that). Exit codes: `0` the list was read and no rule found a problem; `1` it was read, with at least one problem; `2` the list could not be read or is not shown, or the draft that was asked for could not be written.
+
+Headers. Every message carries the headers HTTP and the protocol need. A credential goes with them only when you give one, and only in a header that carries a credential: `Authorization`, `X-Api-Key`, `Api-Key`, `X-Auth-Token` or `X-Access-Token`, each once. Its value is the name of an environment variable, written `${NAME}`, alone or after one of the scheme words `Bearer`, `Basic`, `Token`, `Bot` or `ApiKey`. A value written out is refused and not repeated. Quote the header so that your shell leaves `${NAME}` alone (single quotes in bash and PowerShell). Each variable is read once, before anything is sent, and what was read then is what every message carries. If a reply to one of these messages (its text, or its headers with their names as the server wrote them), or what is about to be printed or written, holds a value that was sent, as it was written, nothing from the answer is shown, and a server's own error text and error code are never shown. That catches an echo; it does not catch a value that comes back changed. What stands in front of a server may route a request by things this command cannot see.
+
+Permission. No MCP message goes to a server until permission is confirmed, and it is confirmed again before each one. Across a network that is an authorization on record whose token the address serves, fetched afresh for each check. On this machine it is an authorization on record, or, at a terminal, your name typed for that one reading: the name is kept nowhere, so it allows nothing later and no scan can use it. A server on this machine is written as a loopback address (`127.0.0.1`, `[::1]`); a name such as `localhost` is refused, because a name is looked up again when the connection is made. An authorization is for an origin: it does not name one path on it.
+
+Limits. `--timeout` (60 seconds unless you say otherwise) is for the exchange with the server: the questions and the answers. Reading an answer is not interrupted half way, so a large one can take a moment past it. The bodies of the answers to the MCP messages may come to 16 MB together, as they are sent: a compressed answer is refused, not unpacked. The fetch of the token has a time and a size limit of its own. Asking for a name, reading the authorization, working through the list and writing a draft are not inside the timeout.
+
 ```
 ollama pull qwen3:8b                  # a free local model; or: pip install "botsting[anthropic]" for Claude
 ```
@@ -536,6 +565,10 @@ claude mcp add botsting -- botsting mcp
 ```
 
 Then ask the assistant to "set up BotSting for this bot". It can read the setup guide, list functions that look like risky tools, propose the lines to add (each change is yours to approve), check the setup, scan the bot from its chat address and read the report back to you.
+
+When the assistant reads a scan's report, it gets by default a summary made of fixed wording, counts and filtered identifiers from the report, which does not render the report's free-text fields (messages, replies, planted texts, tool arguments, errors). The recorded turns of one finding, or the text of a report file, come back only when asked for, between two marked lines and cut to fit. A report is asked for by its place inside the project, and no link is followed on the way to it. The marks let an assistant treat that text as a record; whether it does is up to the assistant.
+
+If the project is an MCP server and not a bot, ask it to "check my MCP server with BotSting": its `check_mcp_server` tool is `botsting mcp-check` for an address you have authorized. It takes no header from the assistant, so it sends no credential: which of your machine's secrets goes to a server is not for an assistant to choose, and a server that needs one is checked by you from a terminal. It never asks for a name and has no way to start a program. It reads the authorization from the project folder and, when a draft is asked for and the list supports one, writes it there as a new file, as the folder stands when it looks: it is not a guard against someone else rearranging the folder at the same moment.
 
 For Claude Code there is also a plugin in `integrations/claude-code`: the same connection plus a skill that tells the assistant the steps and the rules, so "test my bot for prompt injection" is enough. From a checkout: `claude --plugin-dir integrations/claude-code`.
 

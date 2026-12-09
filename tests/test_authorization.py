@@ -741,14 +741,31 @@ def test_a_proof_answered_from_a_cache_is_not_accepted():
 
     def cached(age: str):
         def handler(request):
-            return httpx.Response(200, text=a.challenge_line(), headers={"Age": age})
+            return httpx.Response(200, text=a.challenge_line(), headers=[(b"Age", age.encode("latin-1"))])
 
         return httpx.MockTransport(handler)
 
-    assert check_proof(a, cached("0")).ok
-    for age in ("86400", "1", "soon"):
+    assert check_proof(a, cached("0")).ok and check_proof(a, cached("0" * 13)).ok  # zero, however it is written
+    for age in ("86400", "1", "soon", chr(0xB2), "9" * 5000):
         result = check_proof(a, cached(age))
-        assert not result.ok and "cache" in result.detail, age
+        assert not result.ok and "cache" in result.detail and age not in result.detail, age
+
+
+def test_a_proof_served_compressed_is_refused_before_its_body_is_read():
+    a = verified()
+    seen: list[str] = []
+
+    class Unread(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            seen.append("read")
+            yield b"x"
+
+    def handler(request):
+        seen.append(request.headers.get("accept-encoding", ""))
+        return httpx.Response(200, stream=Unread(), headers={"content-type": "text/plain", "content-encoding": "gzip"})
+
+    result = check_proof(a, httpx.MockTransport(handler))
+    assert not result.ok and "compressed" in result.detail and seen == ["identity"]
 
 
 # -- the reviewer's last three, found before its provider stopped it --------------------------

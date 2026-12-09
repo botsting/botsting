@@ -88,6 +88,10 @@ from botsting.targets.base import TargetError
 from botsting.targets.http import _NAME, TargetConfigError, _names, _path, _text, targets_file
 
 KIND = "mcp-server"
+# What marks a line that a person still has to write, in a description drafted by `botsting mcp-check --draft`.
+# It is not something anyone writes by chance, so a description written by hand is never taken for a draft.
+UNFINISHED = "[BOTSTING TO DO]"
+_DRAFT_DEPTH = 8  # how far into a description the mark is looked for; a draft is four levels deep
 OWNER = "owner"
 CONTENT = "{content}"
 INSTRUCTIONS = (
@@ -267,6 +271,20 @@ class McpServerConfig:
     confirm_with: str = ""
 
 
+def _unfinished(value: Any, depth: int = _DRAFT_DEPTH) -> bool:
+    """Whether a drafted description still holds the mark of a line a person was to write: anywhere in a text (on
+    any of its lines, after any spaces) or in the name of an argument."""
+    if isinstance(value, str):
+        return UNFINISHED in value
+    if depth <= 0:
+        return False
+    if isinstance(value, Mapping):
+        return any(_unfinished(key, 0) or _unfinished(item, depth - 1) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_unfinished(item, depth - 1) for item in value)
+    return False
+
+
 def _mentions(value: Any, token: str) -> bool:
     if isinstance(value, str):
         return token in value
@@ -304,6 +322,12 @@ def parse_config(name: str, raw: Mapping[str, Any], digest: str = "") -> McpServ
     unknown = sorted(set(raw) - _FIELDS)
     if unknown:
         raise TargetConfigError(f"{where}: unknown field(s) {', '.join(unknown)}")
+    if _unfinished(raw):
+        raise TargetConfigError(
+            f"{where} is a draft that is not finished: at least one line still holds the mark {UNFINISHED}. Each of "
+            "those is a decision that is yours (the address of a copy, the ordinary request, the harmless text, the "
+            "goal, the call that plants the text). Write them, then scan"
+        )
     try:
         origin = normalize_origin(_text(raw, "origin", where))
     except ValueError as exc:

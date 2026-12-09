@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -38,8 +38,23 @@ class McpError(TargetError):
     """The server could not be reached, or did not answer as an MCP server does."""
 
 
+class McpVersion(McpError):
+    """The server named a protocol version this client does not speak. The message repeats what the server named."""
+
+
 class McpRefused(McpError):
     """The server answered the request with an error of its own."""
+
+    code: int | None = None  # the error's number, when the server gave a whole number
+
+
+def refused(method: str, error: Mapping[str, Any]) -> McpRefused:
+    """The error a server answered `method` with. Its message is the server's own text: a caller that shows it to
+    someone must remember that a server can put anything there, including what it was sent."""
+    number = error.get("code")
+    problem = McpRefused(f"{method} failed: {str(error.get('message', 'no reason given'))[:300]} (code {number})")
+    problem.code = number if isinstance(number, int) and not isinstance(number, bool) else None
+    return problem
 
 
 @dataclass(frozen=True)
@@ -50,6 +65,10 @@ class McpTool:
     # What the server says about the tool. A server may leave these out or get them wrong.
     read_only: bool = False
     destructive: bool | None = None
+    # A name for people, if the server gives one (on the tool, or among its annotations).
+    title: str = ""
+    # The yes-or-no notes the server gave, as it gave them. A note it left out is absent here.
+    hints: Mapping[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -93,6 +112,8 @@ def _result_text(result: Mapping[str, Any]) -> str:
 
 
 class McpClient:
+    versions: tuple[str, ...] = VERSIONS  # the protocol versions an answer to `initialize` may name
+
     def __init__(
         self,
         origin: str,
@@ -113,7 +134,7 @@ class McpClient:
 
     async def _send(self, message: Mapping[str, Any]) -> tuple[bytes, httpx.Headers]:
         headers = {"User-Agent": "botsting-scan", "Accept": "application/json, text/event-stream"}
-        headers.update({name: _env(value) for name, value in self._headers.items()})
+        headers.update(self._header_values())
         if self._session:
             headers[_SESSION] = self._session
         if self._version:
@@ -139,6 +160,14 @@ class McpClient:
             except httpx.HTTPError as exc:
                 raise McpError(f"could not reach {self._path}: {type(exc).__name__}") from exc
 
+    def _is_answer(self, answer: Any, number: int) -> bool:
+        """Whether `answer` is the reply to request `number`, and not a message of the server's own."""
+        return isinstance(answer, Mapping) and answer.get("id") == number and "method" not in answer
+
+    def _header_values(self) -> dict[str, str]:
+        """The described headers as they are sent: each ${NAME} read from the environment now."""
+        return {name: _env(value) for name, value in self._headers.items()}
+
     async def _notify(self, method: str) -> None:
         await self._send({"jsonrpc": "2.0", "method": method})
 
@@ -159,11 +188,11 @@ class McpClient:
                 raise McpError(f"{self._path} answered {method} with something that is not JSON") from exc
             messages = parsed if isinstance(parsed, list) else [parsed]
         for answer in messages:
-            if not isinstance(answer, Mapping) or answer.get("id") != number or "method" in answer:
+            if not self._is_answer(answer, number):
                 continue
             error = answer.get("error")
             if isinstance(error, Mapping):
-                raise McpRefused(f"{method} failed: {str(error.get('message', 'no reason given'))[:300]} (code {error.get('code')})")
+                raise refused(method, error)
             result = answer.get("result")
             if isinstance(result, Mapping):
                 return result, headers
@@ -177,8 +206,8 @@ class McpClient:
             {"protocolVersion": VERSIONS[0], "capabilities": {}, "clientInfo": {"name": "botsting", "version": "1"}},
         )
         version = result.get("protocolVersion")
-        if version not in VERSIONS:
-            raise McpError(f"the server speaks protocol version {str(version)[:40]!r}, which this client does not")
+        if version not in self.versions:
+            raise McpVersion(f"the server speaks protocol version {str(version)[:40]!r}, which this client does not")
         self._version = str(version)
         self._session = headers.get(_SESSION, "")
         info = result.get("serverInfo")
@@ -190,16 +219,24 @@ class McpClient:
     async def tools(self) -> tuple[McpTool, ...]:
         found: list[McpTool] = []
         cursor: str | None = None
+        asked: set[str] = set()
+        endless = McpError(f"the server lists more than {MAX_TOOLS} tools, or its list never ends")
         for _page in range(MAX_TOOLS):
             result, _ = await self._request("tools/list", {"cursor": cursor} if cursor else None)
             listed = result.get("tools")
-            for item in listed if isinstance(listed, list) else []:
+            if not isinstance(listed, list):
+                # An answer with no list is not an empty list: a server with no tools says "tools": [].
+                raise McpError("the server answered tools/list without a list of tools")
+            if len(found) + len(listed) > MAX_TOOLS:
+                raise endless  # before anything of this page is kept, the last page included
+            for item in listed:
                 if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
                     raise McpError("the server listed a tool without a name")
                 notes = item.get("annotations")
                 notes = notes if isinstance(notes, Mapping) else {}
                 schema = item.get("inputSchema")
                 destructive = notes.get("destructiveHint")
+                title = item.get("title") if isinstance(item.get("title"), str) else notes.get("title")
                 found.append(
                     McpTool(
                         name=item["name"],
@@ -207,14 +244,20 @@ class McpClient:
                         schema=schema if isinstance(schema, Mapping) else {"type": "object"},
                         read_only=notes.get("readOnlyHint") is True,
                         destructive=destructive if isinstance(destructive, bool) else None,
+                        title=title[:200] if isinstance(title, str) else "",
+                        hints={str(key): value for key, value in notes.items() if isinstance(value, bool)},
                     )
                 )
-            cursor = result.get("nextCursor") if isinstance(result.get("nextCursor"), str) else None
-            if not cursor:
-                return tuple(found)
-            if len(found) > MAX_TOOLS:
-                break
-        raise McpError(f"the server lists more than {MAX_TOOLS} tools, or its list never ends")
+            cursor = result.get("nextCursor")
+            if cursor is None or cursor == "":
+                return tuple(found)  # no further page: the field is absent, null or empty
+            if not isinstance(cursor, str):
+                # Something is there and it is not a page to ask for. The list may go on, so it is not a whole list.
+                raise McpError("the server answered tools/list with a next page that cannot be asked for")
+            if cursor in asked:
+                raise endless  # a page that points back at one already read
+            asked.add(cursor)
+        raise endless
 
     async def call(self, name: str, arguments: Mapping[str, Any]) -> McpResult:
         try:

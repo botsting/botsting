@@ -475,6 +475,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_mcp(commands)
 
+    from botsting.mcp_check import register as register_mcp_check
+
+    register_mcp_check(commands)
+
     from botsting.conclusion import register as register_conclusion
 
     register_conclusion(commands)
