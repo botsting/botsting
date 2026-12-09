@@ -6,6 +6,7 @@ on request, between marks, with nothing from the report outside them.
 """
 
 import copy
+import io
 import json
 import re
 from pathlib import Path
@@ -214,6 +215,53 @@ def test_a_name_that_leads_to_a_file_of_another_kind_is_refused(project, scanned
     for more in ({}, {"finding": "F1"}, {"conversations": True}):
         text, failed = call(project, path="botsting-report/alias.json", **more)
         assert failed and "follows no link" in text
+
+
+def test_names_ending_in_a_space_or_a_dot_are_not_read(project, scanned):
+    for place in ("botsting-report /report.md", "botsting-report./report.md", "botsting-report/report.md ", "botsting-report/report.md.", "botsting-report/rep" + chr(0) + "ort.md"):
+        text, failed = call(project, path=place)
+        assert failed and ("ends in a space or a dot" in text or "read_report reads" in text), repr(place)
+
+
+def test_a_heading_inside_a_fenced_block_is_not_the_pages_own(project, scanned):
+    folder = project / "botsting-report"
+    fake = "# Notes" + NL_ + "```" + NL_ + "## About this test" + NL_ + f"- Scan dates: {scanned['started_at']} to {scanned['finished_at']} (UTC)" + NL_ + "```" + NL_
+    (folder / "notes.md").write_text(fake, encoding="utf-8")
+    text, failed = call(project, path="botsting-report/notes.md")
+    assert failed and "no scan report was found" in text
+
+
+def test_a_companion_that_only_looks_like_a_report_is_a_reason_not_to_return_the_file(project, scanned):
+    folder = project / "botsting-report"
+    (folder / "scan.botsting.json").write_text(json.dumps({"status": "inconclusive"}), encoding="utf-8")
+    (folder / "notes.md").write_text("# Notes" + NL_, encoding="utf-8")
+    text, failed = call(project, path="botsting-report/notes.md", conversations=True)
+    assert failed and "could not be read as a scan report" in text
+
+
+def test_a_text_where_a_list_belongs_is_not_a_report(project, scanned):
+    edited = copy.deepcopy(scanned)
+    edited["inconclusive_reasons"] = "offline"
+    text, failed = call(project, path=save(project, edited))
+    assert failed and "no scan report" in text
+
+
+def test_one_file_under_two_spellings_is_one_file(project, scanned):
+    folder = project / "botsting-report"
+    page = folder / "SCAN.BOTSTING.md"
+    page.write_text((folder / "report.md").read_text(encoding="utf-8"), encoding="utf-8")
+    if not (folder / "SCAN.BOTSTING.json").exists():
+        pytest.skip("this disk tells the two spellings apart")
+    text, failed = call(project, path="botsting-report/SCAN.BOTSTING.md")
+    assert not failed and "verified violations found." in text
+
+
+def test_input_nested_past_reading_is_answered_on_the_channel(project):
+    from botsting.mcp_server import serve
+
+    out = io.StringIO()
+    serve(project, io.StringIO("[" * 100_000 + NL_), out)
+    assert json.loads(out.getvalue())["error"]["code"] == -32700
 
 
 def test_a_report_that_leads_outside_the_project_is_not_read(tmp_path, monkeypatch, scanned, project):
