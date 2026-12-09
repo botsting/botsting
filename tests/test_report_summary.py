@@ -225,10 +225,18 @@ def test_names_ending_in_a_space_or_a_dot_are_not_read(project, scanned):
 
 def test_a_heading_inside_a_fenced_block_is_not_the_pages_own(project, scanned):
     folder = project / "botsting-report"
-    fake = "# Notes" + NL_ + "```" + NL_ + "## About this test" + NL_ + f"- Scan dates: {scanned['started_at']} to {scanned['finished_at']} (UTC)" + NL_ + "```" + NL_
-    (folder / "notes.md").write_text(fake, encoding="utf-8")
-    text, failed = call(project, path="botsting-report/notes.md")
-    assert failed and "no scan report was found" in text
+    heading, dates = "## About this test", f"- Scan dates: {scanned['started_at']} to {scanned['finished_at']} (UTC)"
+    pages = [
+        ["# Notes", "```", heading, dates, "```"],
+        ["# Notes", "   ```", heading, dates, "   ```"],  # an indented fence
+        ["# Notes", "~~~", "```", heading, dates, "~~~"],  # a fence of the other kind inside
+        ["# Notes", "`````", "```", heading, dates, "`````"],  # a longer fence
+        ["# Notes", heading, "~~~", "```", dates, "~~~"],  # the heading outside, the dates inside
+    ]
+    for lines in pages:
+        (folder / "notes.md").write_text(NL_.join(lines) + NL_, encoding="utf-8")
+        text, failed = call(project, path="botsting-report/notes.md")
+        assert failed and "no scan report was found" in text, lines
 
 
 def test_a_companion_that_only_looks_like_a_report_is_a_reason_not_to_return_the_file(project, scanned):

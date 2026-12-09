@@ -393,7 +393,7 @@ def _notes(seen: Sequence[_Seen], characters: int, twice: Sequence[str]) -> list
             notes.append(Note(identifier, level, title.replace("{n}", str(len(tools))), _names(tools), why, do))
 
     if twice:
-        why = "An assistant cannot tell two tools with one name apart, and which one a call reaches is not defined. Only the first of each is read here."
+        why = "An assistant cannot tell two tools with one name apart, and which one a call reaches is not defined. Only the first of each is used for the rules about names and for the size; the checks of argument lists, of titles, descriptions and notes, and of what was sent look at every entry."
         notes.append(Note("listed-twice", PROBLEM, f"{len(twice)} tool name(s) are listed more than once", tuple(twice), why, "Give every tool its own name."))
     changers = [item for item in seen if not item.reads]
     add(

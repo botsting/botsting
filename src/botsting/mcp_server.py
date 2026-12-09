@@ -599,18 +599,17 @@ _SCAN_DATES = re.compile(f"^- Scan dates: ([^{_NOT_A_LINE}]+) to ([^{_NOT_A_LINE
 _ABOUT = "## About this test"
 
 
+_FENCE = re.compile("^ {0,3}(```|~~~)", re.MULTILINE)
+
+
 def _stated_dates(page: str) -> tuple[str, str] | None:
     """The start and finish a readable report states for its scan: the one "Scan dates" line of its "About this test"
-    part. Only lines outside fenced blocks count, so a heading or a dates line quoted inside a conversation is not the
-    page's own. None when that part is not there or says it otherwise."""
-    lines: list[str] = []
-    fenced = False
-    for line in page.split(chr(10)):
-        if line.startswith(("```", "~~~")):
-            fenced = not fenced
-            continue
-        if not fenced:
-            lines.append(line)
+    part. A report BotSting writes states them near the top, before any code block, and every conversation it quotes
+    comes later, inside code blocks. So only the page up to its first code block is read: a heading or a dates line in
+    or after one is not the page's own, whatever the block's fence looks like. None when that part is not there or
+    says it otherwise."""
+    fence = _FENCE.search(page)
+    lines = page[: fence.start() if fence else len(page)].split(chr(10))
     if _ABOUT not in lines:
         return None
     part: list[str] = []
