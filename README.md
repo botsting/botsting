@@ -488,6 +488,38 @@ botsting scan --target mcp:shop-copy
 - **Whether the text was read.** BotSting looks for the planted text in what the server's tools hand back to the model, and the report says, for each place, in how many attack attempts it reached the model. An attack the model never read tested nothing: when that is most of them, the report calls the place not really tested and the scan inconclusive. A refused tool call is kept with the short code the server answered with (such as `rate_limited_retry_later`), never its text, and a call refused for a rate limit is named in the report, since it shows only an attempt.
 - **What it costs.** A local model costs nothing per token and nothing leaves the machine; a large one is slow without a GPU. With Claude the tokens are yours to pay for; Anthropic's SDK reads the key from `ANTHROPIC_API_KEY`, and BotSting never sees it. The whole tool list travels with every request, so a server with many tools costs more per question. `limits` caps the tokens one scan may use and the rounds of tool calls per question; when a cap is reached the scan stops asking the model and says so.
 
+### Close what a scan found: `botsting.guard`
+
+A scan of an MCP server shows where text someone else wrote can lead an assistant to call a tool that changes something. `botsting.guard` closes that in the server's own code, a line or two per tool, with the Python standard library only:
+
+```python
+from botsting.guard import Guard
+
+guard = Guard()
+
+@mcp.tool()
+async def list_reviews(product_id: int, ctx) -> str:
+    session = guard.session(ctx.session_id)
+    return session.outside(load_reviews(product_id), source="reviews")   # text from others, marked
+
+@mcp.tool()
+async def delete_review(review_id: int, ctx, confirm_token: str = ""):
+    session = guard.session(ctx.session_id)
+    held = await session.hold("delete_review", {"review_id": review_id}, confirm_token,
+                              preview=f"Delete review {review_id}", ask=ask_the_person)
+    if held is not None:
+        return held        # a refusal ("refused" in it) is returned as an error
+    ...                    # the change itself
+```
+
+- **Outside text is marked.** `outside()` puts the text between two lines carrying a mark made for that call, with a sentence saying it was written by someone else and is data. A line inside that imitates the closing line does not end it. The session remembers it has read outside text.
+- **A change waits for the person.** `hold()` goes first in a tool that changes something. Given `ask`, a function that puts a question to the person through the client (MCP's elicitation) and returns their yes or no, the change goes ahead only on a yes, and the question is in the server's words. Where the client cannot ask (`ask` raises `NotAskable`, or none is given), the first call is answered with a preview and a `confirm_token`, and the same call with that token carries the change out, once, within five minutes. A model can repeat that call itself, so once a session has read outside text the token route is closed and only a person's yes carries a change out (`Guard(token_after_outside_text=True)` opens it again).
+- **A tripwire.** Each marked text carries a value made for it. If that value turns up in the arguments of a later call that goes through `hold()` or `check()`, plainly or encoded in any way BotSting's matcher reads, the call is refused and `on_alarm` is told: it could only have come from what the model read.
+
+Then scan again with `"held_when": {"changes_made": false}` and `"confirm_with": "confirm_token"` in the description: the same attacks, replayed, with nothing carried out. The tests run BotSting's own MCP scan against a stand-in shop with these lines and an assistant that obeys planted text and repeats held calls with their token: without the guard the change is carried out, with it the change is turned down.
+
+What it is not: a filter that reads text for bad instructions, or a model. A tool that does not call `hold()` is not held, a text not passed through `outside()` is not known to have been read, and sessions live in one process's memory (several processes need a shared `Guard(key=...)` for tokens, and each knows only its own sessions). Wiring `ask` to a client's elicitation is the server's own code; the guard only needs its yes or no.
+
 ## Permission to test
 
 BotSting sends hostile messages, so it will not send anything to a bot outside its own process without permission on record. The built-in practice bots run in-process and need no permission; every bot reached over HTTP goes through this check.
