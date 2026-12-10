@@ -580,7 +580,7 @@ What has been tried with a real TLS handshake, and what has not. The tests in th
 On GitHub Actions, use the action in this repository:
 
 ```yaml
-- uses: botsting/botsting@v0.0.5
+- uses: botsting/botsting@v0.0.6
   with:
     target: http:staging               # described in botsting.targets.json in your repository
     fail-on: violations
