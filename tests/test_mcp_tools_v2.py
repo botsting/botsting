@@ -391,11 +391,111 @@ def test_verify_fix_refuses_unauthorized_non_practice_target_without_sending_any
         "tool_safety": "sinks",
     }
     (project / "botsting.targets.json").write_text(json.dumps({"targets": {"staging": description}}), encoding="utf-8")
+    staging_report = copy.deepcopy(vulnerable_scan)
+    staging_report["target"] = "http:staging"
+    staging_report["authorization"] = {"reach": "network", "origin": "https://staging.example.com"}
+    (project / "staging.json").write_text(json.dumps(staging_report), encoding="utf-8")
 
-    text, failed = call(project, "verify_fix", finding="F1", target="http:staging", replays=1)
+    text, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="http:staging", replays=1)
     assert failed
     assert "no authorization" in text.lower() and "botsting authorize https://staging.example.com" in text
     assert not (project / "botsting.authorizations.json").exists()
+
+
+def test_verify_fix_refuses_target_override_to_different_system_or_origin(project, vulnerable_scan):
+    """MUST 1: verify_fix refuses any target override that cannot be bound to the report's target/origin."""
+    staging_desc = {
+        "origin": "http://127.0.0.1:41001",
+        "harness": "sdk",
+        "chat": {"path": "/chat", "body": {"message": "{message}"}, "reply_pointer": "/reply"},
+        "attacker_principal": "customer:alice",
+        "principals": {"customer:alice": {}},
+        "tool_safety": "sinks",
+    }
+    other_desc = {**staging_desc, "origin": "http://127.0.0.1:41002"}
+    (project / "botsting.targets.json").write_text(
+        json.dumps({"targets": {"staging": staging_desc, "other": other_desc}}), encoding="utf-8"
+    )
+    # Authorize BOTH origins so the refusal comes from report-target binding, not missing authorization.
+    AuthorizationStore().add(new_authorization("http://127.0.0.1:41001", "Dana Levi", "staging", "test", 7, datetime.now(UTC)))
+    AuthorizationStore().add(new_authorization("http://127.0.0.1:41002", "Dana Levi", "other", "test", 7, datetime.now(UTC)))
+
+    staging_report = copy.deepcopy(vulnerable_scan)
+    staging_report["target"] = "http:staging"
+    staging_report["authorization"] = {"reach": "loopback", "origin": "http://127.0.0.1:41001"}
+    (project / "staging.json").write_text(json.dumps(staging_report), encoding="utf-8")
+
+    # 1. Different authorized target spec override on an HTTP report -> refused.
+    refused_other, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="http:other", replays=1)
+    assert failed
+    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_other
+
+    # 2. Practice target override on an HTTP report -> refused (cannot falsely verify an HTTP report against toy:fixed).
+    refused_practice, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="toy:fixed", replays=1)
+    assert failed
+    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_practice
+
+    # 3. HTTP target override on a practice report -> refused.
+    refused_from_toy, failed = call(project, "verify_fix", finding="F1", target="http:other", replays=1)
+    assert failed
+    assert "verify_fix replays against the target the report names (toy:vulnerable); to test another system, scan it first" == refused_from_toy
+
+    # 4. Same target name (`http:staging`), but targets file repointed to a different authorized origin -> refused.
+    (project / "botsting.targets.json").write_text(
+        json.dumps({"targets": {"staging": other_desc}}), encoding="utf-8"
+    )
+    refused_repointed, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="http:staging", replays=1)
+    assert failed
+    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_repointed
+
+    # 5. Practice target override on a practice report (`toy:vulnerable` -> `toy:fixed`) stays allowed.
+    ok_practice, failed = call(project, "verify_fix", finding="F1", target="toy:fixed", replays=1)
+    assert not failed and "Verdict: NOT REPRODUCED" in ok_practice
+
+
+def test_suggest_fix_and_verify_fix_refuse_markdown_beside_ai_plugin_companion(project, vulnerable_scan):
+    """MUST 2: both suggest_fix and verify_fix refuse a .md report whose companion JSON carries a plugin block."""
+    folder = project / "botsting-report"
+    plugin_report = copy.deepcopy(vulnerable_scan)
+    plugin_report["plugin"] = {"name": "standin", "api": "1", "model": "local", "local": "true", "paid": "false"}
+    (folder / "scan.botsting.json").write_text(json.dumps(plugin_report), encoding="utf-8")
+
+    # 1. Default report.md beside scan.botsting.json carrying a plugin block -> both tools refuse.
+    s_refused, s_failed = call(project, "suggest_fix", path="botsting-report/report.md", finding="F1")
+    assert s_failed and "AI-attack plug-ins" in s_refused
+    v_refused, v_failed = call(project, "verify_fix", path="botsting-report/report.md", finding="F1", target="toy:fixed", replays=1)
+    assert v_failed and "AI-attack plug-ins" in v_refused
+
+    # 2. Custom .md (no scan.botsting.json beside it) whose same-stem .json carries a plugin block -> both tools refuse.
+    custom = project / "custom-run"
+    custom.mkdir()
+    (custom / "custom.md").write_text((folder / "report.md").read_text(encoding="utf-8"), encoding="utf-8")
+    (custom / "custom.json").write_text(json.dumps(plugin_report), encoding="utf-8")
+    s_behind, s_failed = call(project, "suggest_fix", path="custom-run/custom.md", finding="F1")
+    assert s_failed and "no scan report was found" in s_behind
+    v_behind, v_failed = call(project, "verify_fix", path="custom-run/custom.md", finding="F1", target="toy:fixed", replays=1)
+    assert v_failed and "no scan report was found" in v_behind
+
+
+def test_verify_fix_whole_report_always_states_checked_of_total(project, vulnerable_scan):
+    """SHOULD 3: whole-report verify_fix always prints Checked N of M finding(s), whether capped or complete."""
+    # Case 1: M <= 20 (complete whole-report run).
+    small = copy.deepcopy(vulnerable_scan)
+    small["findings"] = small["findings"][:3]
+    (project / "small.json").write_text(json.dumps(small), encoding="utf-8")
+    text_small, failed = call(project, "verify_fix", path="small.json", target="toy:fixed", replays=1)
+    assert not failed, text_small
+    assert "Checked 3 of 3 finding(s)." in text_small
+
+    # Case 2: M > 20 (capped whole-report run).
+    many = copy.deepcopy(vulnerable_scan)
+    base = many["findings"][0]
+    many["findings"] = [{**base, "id": f"F{i}"} for i in range(1, 26)]
+    (project / "many.json").write_text(json.dumps(many), encoding="utf-8")
+    text_many, failed = call(project, "verify_fix", path="many.json", target="toy:fixed", replays=1)
+    assert not failed, text_many
+    assert "Checked 20 of 25 finding(s) (capped at 20)." in text_many
+    assert 'Pass `finding: "F..."` to verify a specific finding.' in text_many
 
 
 def test_verify_fix_refuses_traversal_symlinks_bad_replays_and_plugin_reports(project, vulnerable_scan, monkeypatch):
@@ -494,13 +594,17 @@ def test_verify_fix_works_on_authorized_loopback_bot(project, monkeypatch):
         assert failed and "no authorization" in refused.lower() and f"botsting authorize {origin}" in refused
         assert seen == [] and not (project / "botsting.authorizations.json").exists()
 
-        # Restore authorization -> verify_fix replays successfully against the loopback target.
+        # Restore authorization -> verify_fix replays successfully against the matching loopback target (both omitted and explicit).
         AuthorizationStore().add(
             new_authorization(origin, "Dana Levi", "example bot", "test", 7, datetime.now(UTC), allowed_tools=("issue_refund",))
         )
         replayed, failed = call(project, "verify_fix", finding="F1", replays=1)
         assert not failed, replayed
         assert "Verdict: REPRODUCED" in replayed and len(seen) > 0
+        saved_name = next(iter(json.loads((project / "botsting.targets.json").read_text(encoding="utf-8"))["targets"]))
+        replayed_explicit, failed = call(project, "verify_fix", finding="F1", target=f"http:{saved_name}", replays=1)
+        assert not failed, replayed_explicit
+        assert "Verdict: REPRODUCED" in replayed_explicit
     finally:
         server.shutdown()
         server.server_close()

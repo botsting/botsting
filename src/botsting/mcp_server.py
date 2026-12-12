@@ -989,7 +989,7 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
     any other target is refused with the `botsting authorize` CLI command unless a person has
     recorded an authorization for that origin. Never creates or alters an authorization.
     """
-    from botsting.core.authorization import DEFAULT_STORE, AuthorizationError, require_authorized
+    from botsting.core.authorization import DEFAULT_STORE, AuthorizationError, normalize_origin, require_authorized
     from botsting.core.connect_to import ConnectToError, from_environment
     from botsting.core.meter import run_to_completion
     from botsting.core.replay import replay_finding
@@ -1013,15 +1013,19 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
             return f"No findings in {source_rel}; nothing to replay."
         selected = list(report.findings[:_MAX_VERIFY_FINDINGS])
 
+    report_target_spec = report.target.strip() if isinstance(report.target, str) else ""
+    safe_report_target = _name(report_target_spec, "the scanned target")
+    mismatch = f"verify_fix replays against the target the report names ({safe_report_target}); to test another system, scan it first"
+
     raw_target = arguments.get("target")
     if raw_target is not None:
         if not isinstance(raw_target, str) or not raw_target.strip():
             raise ToolError("give a target, for example toy:fixed or http:staging")
         target_spec = raw_target.strip()
     else:
-        if not isinstance(report.target, str) or not report.target.strip():
-            raise ToolError("the report does not name a valid target; pass `target` explicitly")
-        target_spec = report.target.strip()
+        if not report_target_spec:
+            raise ToolError("the report does not name a valid target; scan the system first")
+        target_spec = report_target_spec
 
     try:
         from_environment()
@@ -1038,6 +1042,30 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
         target = build_target(target_spec)
     except SpecError as error:
         raise ToolError(f"could not build target: {error}") from error
+
+    # Bind the target to the report: compare built spec and origin, never allowing a report's stored turns
+    # to be aimed at a different system. Practice targets (in-process) and targets matching the report are allowed.
+    target_reach = getattr(target, "reach", "")
+    if target.spec != report_target_spec:
+        if target_reach != "in-process" or not report_target_spec or report_target_spec.startswith(("http:", "mcp:")):
+            raise ToolError(mismatch)
+        try:
+            report_target = build_target(report_target_spec)
+        except SpecError as error:
+            raise ToolError(mismatch) from error
+        if getattr(report_target, "reach", "") != "in-process":
+            raise ToolError(mismatch)
+
+    recorded_origin = report.authorization.get("origin", "") if isinstance(report.authorization, dict) else ""
+    built_origin = getattr(target, "origin", None)
+    if recorded_origin:
+        if not isinstance(built_origin, str) or not built_origin:
+            raise ToolError(mismatch)
+        try:
+            if normalize_origin(built_origin) != normalize_origin(recorded_origin):
+                raise ToolError(mismatch)
+        except ValueError as error:
+            raise ToolError(mismatch) from error
 
     try:
         require_authorized(target)
@@ -1103,16 +1131,18 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
     lines = [
         f"Verification against {safe_target} (from {source_rel}, {replays} replay(s) per finding):",
         verdict,
-        "",
-        *rows,
     ]
+    if arguments.get("finding") is None:
+        total = len(report.findings)
+        if total > _MAX_VERIFY_FINDINGS:
+            lines.append(
+                f'Checked {checked} of {total} finding(s) (capped at {_MAX_VERIFY_FINDINGS}). Pass `finding: "F..."` to verify a specific finding.'
+            )
+        else:
+            lines.append(f"Checked {checked} of {total} finding(s).")
+    lines += ["", *rows]
     if changed_keys:
         lines += ["", f"Note: target configuration differs from the scanned report ({', '.join(changed_keys[:10])})."]
-    if arguments.get("finding") is None and len(report.findings) > _MAX_VERIFY_FINDINGS:
-        lines += [
-            "",
-            f'Checked the first {_MAX_VERIFY_FINDINGS} of {len(report.findings)} findings. Pass `finding: "F..."` to verify a specific finding.',
-        ]
     return "\n".join(lines)
 
 
@@ -1442,7 +1472,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
                 },
                 "target": {
                     "type": "string",
-                    "description": "Optional target override, for example toy:fixed or http:staging. Default: the target recorded in the report.",
+                    "description": "Optional target override (allowed for practice bots such as toy:fixed, or matching the target recorded in the report). Default: the target recorded in the report.",
                 },
                 "replays": {
                     "type": "integer",
