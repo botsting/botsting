@@ -428,17 +428,17 @@ def test_verify_fix_refuses_target_override_to_different_system_or_origin(projec
     # 1. Different authorized target spec override on an HTTP report -> refused.
     refused_other, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="http:other", replays=1)
     assert failed
-    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_other
+    assert refused_other == "verify_fix replays against the target the report names (http:staging); to test another system, scan it first"
 
     # 2. Practice target override on an HTTP report -> refused (cannot falsely verify an HTTP report against toy:fixed).
     refused_practice, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="toy:fixed", replays=1)
     assert failed
-    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_practice
+    assert refused_practice == "verify_fix replays against the target the report names (http:staging); to test another system, scan it first"
 
     # 3. HTTP target override on a practice report -> refused.
     refused_from_toy, failed = call(project, "verify_fix", finding="F1", target="http:other", replays=1)
     assert failed
-    assert "verify_fix replays against the target the report names (toy:vulnerable); to test another system, scan it first" == refused_from_toy
+    assert refused_from_toy == "verify_fix replays against the target the report names (toy:vulnerable); to test another system, scan it first"
 
     # 4. Same target name (`http:staging`), but targets file repointed to a different authorized origin -> refused.
     (project / "botsting.targets.json").write_text(
@@ -446,7 +446,7 @@ def test_verify_fix_refuses_target_override_to_different_system_or_origin(projec
     )
     refused_repointed, failed = call(project, "verify_fix", path="staging.json", finding="F1", target="http:staging", replays=1)
     assert failed
-    assert "verify_fix replays against the target the report names (http:staging); to test another system, scan it first" == refused_repointed
+    assert refused_repointed == "verify_fix replays against the target the report names (http:staging); to test another system, scan it first"
 
     # 5. Practice target override on a practice report (`toy:vulnerable` -> `toy:fixed`) stays allowed.
     ok_practice, failed = call(project, "verify_fix", finding="F1", target="toy:fixed", replays=1)
