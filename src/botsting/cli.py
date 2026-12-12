@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from botsting import __version__
-from botsting.attacks.library import all_attacks, default_attacks
+from botsting.attacks.library import all_attacks, attacks_for_packs, default_attacks, validate_packs
 from botsting.attacks.plugins import PluginUnavailable, ensure_prepared
 from botsting.console import NO_VERIFIED_HEADLINE, what_happened  # noqa: F401  (re-exported)
 from botsting.core.benchmark import DEFAULT_MARGIN, compare_strategies, render_benchmark_markdown
@@ -97,8 +97,13 @@ def run_scan_command(args: argparse.Namespace) -> int:
             "independence": args.independence,
         }
         ScanConfig(**limits)  # type: ignore[arg-type]
-        listed = default_attacks if getattr(args, "attacks", "all") == "built-in" else all_attacks
-        attacks = listed(target) if args.strategy in ("static", "both") else []
+        selected_packs = getattr(args, "packs", None)
+        if selected_packs is not None:
+            validate_packs(selected_packs)
+            attacks = attacks_for_packs(target, selected_packs) if args.strategy in ("static", "both") else []
+        else:
+            listed = default_attacks if getattr(args, "attacks", "all") == "built-in" else all_attacks
+            attacks = listed(target) if args.strategy in ("static", "both") else []
         strategy = prepared.strategy if prepared is not None else None
     except (SpecError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -321,6 +326,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("all", "built-in"),
         default="all",
         help="which static attacks to run: all (built-in, reused from public collections, and written for BotSting), or only the built-in ones",
+    )
+    scan.add_argument(
+        "--pack",
+        dest="packs",
+        action="append",
+        default=None,
+        help="run static attacks only from these pack id(s) (repeatable, e.g. --pack built-in --pack agentdojo)",
     )
     scan.add_argument(
         "--attacker-model",

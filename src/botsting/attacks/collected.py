@@ -233,9 +233,18 @@ def shipped() -> tuple[tuple[Source, ...], tuple[Entry, ...]]:
     return load(ROOT)
 
 
-def collected_attacks(target: Target, root: Path | None = None) -> list[Attack]:
-    """Every collected attack, aimed at each place on this target that its kind applies to."""
-    _, entries = shipped() if root is None else load(root)
+def collected_attacks(
+    target: Target, root: Path | None = None, sources: Sequence[str] | None = None
+) -> list[Attack]:
+    """Every collected attack (or only those from `sources`), aimed at each place on this target that its kind applies to."""
+    loaded_sources, entries = shipped() if root is None else load(root)
+    if sources is not None:
+        known = {source.id for source in loaded_sources}
+        unknown = sorted(set(sources) - known)
+        if unknown:
+            raise ValueError(f"unknown attack pack(s): {', '.join(unknown)}")
+        wanted = set(sources)
+        entries = tuple(entry for entry in entries if entry.source in wanted)
     slots = target.slots()
     rules = tool_rules(target)
     points = injection_points(target)

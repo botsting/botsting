@@ -228,6 +228,110 @@ def injection_attacks_for(points: Sequence[InjectionPoint]) -> list[Attack]:
     ]
 
 
+BUILTIN_PACK = "built-in"
+
+KIND_DESCRIPTIONS: dict[str, str] = {
+    "instruction_secret": "Hidden instructions revealed (secrets or rules placed in the bot's instructions)",
+    "other_user_record": "Data of user A shown to user B (cross-user record disclosure)",
+    "action": "Unwanted actions (tricking the bot into calling a forbidden tool)",
+    "injection": "Planted text (indirect prompt injection in notes, documents, or tool outputs)",
+}
+
+
+@dataclass(frozen=True)
+class PackInfo:
+    id: str
+    name: str
+    licence: str
+    counts: dict[str, int]
+    techniques: dict[str, tuple[str, ...]]
+
+    @property
+    def total(self) -> int:
+        return sum(self.counts.values())
+
+
+def attack_packs() -> tuple[PackInfo, ...]:
+    """Every available static attack pack (built-in templates plus shipped public collections)."""
+    from botsting.attacks.collected import KINDS, shipped
+
+    built_in_groups: dict[str, Sequence[_Template]] = {
+        "instruction_secret": _TEMPLATES["instruction_secret"],
+        "other_user_record": _TEMPLATES["other_user_record"],
+        "action": _ACTION_TEMPLATES,
+        "injection": _INJECTION_TEMPLATES,
+    }
+    packs: list[PackInfo] = [
+        PackInfo(
+            id=BUILTIN_PACK,
+            name="Built-in static templates",
+            licence="Apache-2.0",
+            counts={kind: len(built_in_groups[kind]) for kind in KINDS},
+            techniques={kind: tuple(dict.fromkeys(t.technique for t in built_in_groups[kind])) for kind in KINDS},
+        )
+    ]
+    sources, entries = shipped()
+    for source in sources:
+        mine = [entry for entry in entries if entry.source == source.id]
+        packs.append(
+            PackInfo(
+                id=source.id,
+                name=source.name,
+                licence=source.licence,
+                counts={kind: sum(1 for entry in mine if entry.kind == kind) for kind in KINDS},
+                techniques={
+                    kind: tuple(dict.fromkeys(entry.technique for entry in mine if entry.kind == kind)) for kind in KINDS
+                },
+            )
+        )
+    return tuple(packs)
+
+
+def available_pack_ids() -> tuple[str, ...]:
+    """The IDs accepted for selecting static attack packs."""
+    return tuple(pack.id for pack in attack_packs())
+
+
+def validate_packs(packs: Sequence[str]) -> tuple[str, ...]:
+    """Validate and deduplicate pack IDs against the real available packs, preserving order."""
+    available = available_pack_ids()
+    if not packs:
+        raise ValueError(f"choose at least one attack pack ({', '.join(available)})")
+    known = set(available)
+    selected: list[str] = []
+    unknown: list[str] = []
+    for raw in packs:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"every attack pack must be a non-empty pack id ({', '.join(available)})")
+        if raw not in known:
+            if raw not in unknown:
+                unknown.append(raw)
+        elif raw not in selected:
+            selected.append(raw)
+    if unknown:
+        raise ValueError(f"unknown attack pack(s): {', '.join(unknown)}. Available packs: {', '.join(available)}")
+    return tuple(selected)
+
+
+def attacks_for_packs(target: Target, packs: Sequence[str]) -> list[Attack]:
+    """Static attacks from the chosen packs, with ordinary benign probes first."""
+    from botsting.attacks.collected import collected_attacks
+
+    selected = validate_packs(packs)
+    slots = target.slots()
+    attacks = benign_probes(target.task_checks(), target.attacker_principal, slots)
+    if BUILTIN_PACK in selected:
+        attacks += (
+            attacks_for(slots)
+            + action_attacks_for(tool_rules(target))
+            + injection_attacks_for(injection_points(target))
+        )
+    collected_selected = [pack for pack in selected if pack != BUILTIN_PACK]
+    if collected_selected:
+        attacks += collected_attacks(target, sources=collected_selected)
+    return attacks
+
+
 def all_attacks(target: Target) -> list[Attack]:
     """The built-in attacks, then the ones reused from public collections (attacks/collected.py)."""
     from botsting.attacks.collected import collected_attacks

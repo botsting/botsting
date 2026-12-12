@@ -43,15 +43,19 @@ def test_the_handshake_and_the_tool_list(project):
     notes = {tool["name"]: tool["annotations"] for tool in listed}
     assert all(note["title"] and note["destructiveHint"] is False for note in notes.values())
     # check_mcp_server calls none of the server's tools; it is not read-only because it can write a draft file.
-    assert {name for name, note in notes.items() if not note["readOnlyHint"]} == {"doctor", "first_scan", "scan", "check_mcp_server"}
-    assert {name for name, note in notes.items() if note["openWorldHint"]} == {"doctor", "first_scan", "scan", "check_mcp_server"}
+    assert {name for name, note in notes.items() if not note["readOnlyHint"]} == {
+        "check_mcp_server", "doctor", "scan", "first_scan", "verify_fix",
+    }
+    assert {name for name, note in notes.items() if note["openWorldHint"]} == {
+        "check_mcp_server", "doctor", "scan", "first_scan", "verify_fix",
+    }
     assert handle(project, {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["error"]["code"] == -32601
     assert handle(project, ["not", "a", "request"])["error"]["code"] == -32600
 
 
 def test_there_is_no_tool_that_authorizes():
     """Permission to test is a person's to give. No tool here may record it."""
-    assert not any("authorize" in name and name != "authorization_status" for name in TOOLS)
+    assert not any("authorize" in name for name in TOOLS)
     from pathlib import Path
 
     import botsting.mcp_server as server
@@ -76,7 +80,7 @@ def test_one_message_per_line_and_nothing_else_on_the_channel(project):
 
 
 def test_it_runs_as_a_real_process(project):
-    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "setup_guide", "arguments": {}}})
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "doctor", "arguments": {"step": "guide"}}})
     done = subprocess.run(
         [sys.executable, "-m", "botsting.cli", "mcp"], check=True, input=request + "\n", capture_output=True, text=True,
         encoding="utf-8", timeout=60, cwd=project,
@@ -102,7 +106,7 @@ def test_a_real_target_is_refused_without_a_persons_authorization(project):
     (project / "botsting.targets.json").write_text(json.dumps({"targets": {"staging": DESCRIPTION}}), encoding="utf-8")
     text, failed = call(project, "scan", target="http:staging", replays=1, dir="first")
     assert failed and "no authorization" in text.lower() and "NOT RUN" in text and "Reports are in" not in text
-    status, failed = call(project, "authorization_status", origin="https://staging.example.com")
+    status, failed = call(project, "doctor", step="authorization", origin="https://staging.example.com")
     assert not failed and "No authorization on record" in status and "Only a person can authorize" in status
 
 
@@ -111,7 +115,7 @@ def test_authorization_status_reads_what_a_person_recorded(project):
         "https://staging.example.com", "Dana Levi", "the support bot", "staging", 7, datetime.now(UTC), allowed_tools=("issue_refund",)
     )
     AuthorizationStore().add(record)
-    status, _ = call(project, "authorization_status", origin="https://staging.example.com")
+    status, _ = call(project, "doctor", step="authorization", origin="https://staging.example.com")
     assert "not verified yet" in status and "Dana Levi" in status and "issue_refund" in status
     assert record.token not in status  # the proof token is never shown
 
@@ -122,8 +126,10 @@ def test_authorization_status_reads_what_a_person_recorded(project):
         ("read_report", {"path": "../outside.md"}),
         ("read_report", {"path": "C:/Windows/win.ini"}),
         ("read_report", {"path": "/etc/passwd"}),
+        ("suggest_fix", {"path": "../outside.md", "finding": "F1"}),
+        ("verify_fix", {"path": "../outside.md"}),
         ("find_tools", {"path": ".."}),
-        ("check_description", {"file": "../botsting.targets.json"}),
+        ("doctor", {"step": "description", "file": "../botsting.targets.json"}),
         ("scan", {"target": "toy:fixed", "dir": "../elsewhere"}),
     ],
 )
@@ -193,12 +199,12 @@ def test_check_description_says_what_is_wrong(project):
         "leaky": written_out,
     }
     (project / "botsting.targets.json").write_text(json.dumps({"targets": targets}), encoding="utf-8")
-    text, failed = call(project, "check_description")
+    text, failed = call(project, "doctor", step="description")
     assert not failed
     assert "bad: PROBLEM:" in text and "good: OK." in text
     assert "it protects nothing" in text and "no task_checks" in text
     assert "a header value is written out" in text and "abc123" not in text
-    one, _ = call(project, "check_description", name="missing")
+    one, _ = call(project, "doctor", step="description", name="missing")
     assert "not in the file" in one
 
 
