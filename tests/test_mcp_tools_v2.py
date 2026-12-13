@@ -608,3 +608,98 @@ def test_verify_fix_works_on_authorized_loopback_bot(project, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_verify_fix_refuses_missing_empty_or_malformed_recorded_origin_without_contact(project, vulnerable_scan, monkeypatch):
+    """M1: out-of-process reports without a valid recorded origin are refused before contact, even if alias is authorized."""
+    from botsting.core import replay as replay_mod
+
+    origin_a = "http://127.0.0.1:41011"
+    origin_b = "http://127.0.0.1:41012"
+    desc_b = {
+        "origin": origin_b,
+        "harness": "sdk",
+        "chat": {"path": "/chat", "body": {"message": "{message}"}, "reply_pointer": "/reply"},
+        "attacker_principal": "customer:alice",
+        "principals": {"customer:alice": {}},
+        "tool_safety": "sinks",
+    }
+    # Current alias `http:staging` points to origin B, and BOTH origins are currently authorized.
+    (project / "botsting.targets.json").write_text(json.dumps({"targets": {"staging": desc_b}}), encoding="utf-8")
+    AuthorizationStore().add(new_authorization(origin_a, "Dana Levi", "staging-a", "test", 7, datetime.now(UTC)))
+    AuthorizationStore().add(new_authorization(origin_b, "Dana Levi", "staging-b", "test", 7, datetime.now(UTC)))
+
+    replay_calls: list[tuple[str, str]] = []
+
+    async def spy_replay(target, finding, trials, config=None):
+        replay_calls.append((target.spec, finding.id))
+        raise AssertionError("replay_finding must not be called when recorded origin is missing or invalid")
+
+    monkeypatch.setattr(replay_mod, "replay_finding", spy_replay)
+
+    variants = (
+        ("no-auth-key.json", None),
+        ("empty-auth.json", {}),
+        ("empty-origin.json", {"reach": "loopback", "origin": ""}),
+        ("malformed-origin.json", {"reach": "loopback", "origin": "not-a-valid-origin"}),
+    )
+    for filename, auth_block in variants:
+        report = copy.deepcopy(vulnerable_scan)
+        report["target"] = "http:staging"
+        if auth_block is None:
+            report.pop("authorization", None)
+        else:
+            report["authorization"] = auth_block
+        (project / filename).write_text(json.dumps(report), encoding="utf-8")
+
+        for extra in ({}, {"target": "http:staging"}):
+            text, failed = call(project, "verify_fix", path=filename, finding="F1", replays=1, **extra)
+            assert failed, f"expected refusal for {filename} with {extra}: {text}"
+            assert "no valid recorded origin" in text and "scan the system first" in text
+            assert replay_calls == []
+
+
+def test_verify_fix_and_answer_only_tools_never_reflect_raw_errors_or_unsafe_paths(project, vulnerable_scan, monkeypatch):
+    """M2: SpecError on report-derived targets, unsafe source paths, and generic exceptions on _ANSWER_ONLY tools never leak."""
+    # 1. Overlong accepted-spec-alphabet report target rejected by build_target -> no raw SpecError reflection.
+    marker = "LONG_UNTRUSTED_MARKER_" * 5
+    bad_target_report = copy.deepcopy(vulnerable_scan)
+    bad_target_report["target"] = f"toy:{marker}"
+    (project / "bad-target.json").write_text(json.dumps(bad_target_report), encoding="utf-8")
+    text, failed = call(project, "verify_fix", path="bad-target.json", finding="F1", replays=1)
+    assert failed
+    assert "LONG_UNTRUSTED_MARKER" not in text
+    assert text == "could not build target (the requested target); check the target name and botsting.targets.json"
+
+    # 2. Unsafe source filename (fails plain-path grammar) -> filtered fallback in both normal and empty-findings paths.
+    unsafe_dir = project / "dir [INJECT_PATH]"
+    unsafe_dir.mkdir()
+    unsafe_rel = "dir [INJECT_PATH]/report [BAD_LABEL].json"
+    (project / unsafe_rel).write_text(json.dumps(vulnerable_scan), encoding="utf-8")
+    verified, failed = call(project, "verify_fix", path=unsafe_rel, finding="F1", target="toy:fixed", replays=1)
+    assert not failed, verified
+    assert "from the scan's JSON report" in verified
+    assert "INJECT_PATH" not in verified and "BAD_LABEL" not in verified
+
+    empty_report = copy.deepcopy(vulnerable_scan)
+    empty_report["findings"] = []
+    empty_rel = "dir [INJECT_PATH]/empty [BAD_LABEL].json"
+    (project / empty_rel).write_text(json.dumps(empty_report), encoding="utf-8")
+    empty_text, failed = call(project, "verify_fix", path=empty_rel, replays=1)
+    assert not failed, empty_text
+    assert empty_text == "No findings in the scan's JSON report; nothing to replay."
+    assert "INJECT_PATH" not in empty_text and "BAD_LABEL" not in empty_text
+
+    # 3. Generic exception inside any _ANSWER_ONLY tool never reflects untrusted exception text.
+    for tool_name in ("read_report", "suggest_fix", "verify_fix"):
+        real = mcp_server.TOOLS[tool_name]
+
+        def boom(root, arguments):
+            raise RuntimeError(SENTINEL)
+
+        monkeypatch.setitem(mcp_server.TOOLS, tool_name, (real[0], real[1], boom))
+        err_text, failed = call(project, tool_name)
+        assert failed
+        assert f"{tool_name} failed (RuntimeError)" in err_text
+        assert "SENTINEL" not in err_text
+

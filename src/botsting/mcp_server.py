@@ -737,6 +737,7 @@ def _read_report(root: Path, arguments: dict[str, Any]) -> str:
 
 
 _PY_IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_PLAIN_PATH = re.compile(r"[A-Za-z0-9_.-]{1,80}(?:/[A-Za-z0-9_.-]{1,80}){0,8}")
 _FINDING_KINDS = ("disclosure", "action", "injection")
 _SLOT_KINDS = ("instruction_secret", "other_user_record", "tool_rule", "injection_point")
 _MAX_VERIFY_FINDINGS = 20
@@ -747,6 +748,12 @@ def _safe_py_name(value: object, fallback: str) -> str:
     if isinstance(value, str) and _PY_IDENT.fullmatch(value) and not keyword.iskeyword(value):
         return value
     return fallback
+
+
+def _safe_source_path(source: Path, root: Path) -> str:
+    """Display a report path only when it matches the bounded plain-path grammar (same as report_summary.summary)."""
+    rel = source.relative_to(root).as_posix()
+    return rel if _PLAIN_PATH.fullmatch(rel) else "the scan's JSON report"
 
 
 def _suggest_fix(root: Path, arguments: dict[str, Any]) -> str:
@@ -1004,18 +1011,22 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
     replays = raw_replays
 
     report, source = _load_report(root, arguments.get("path", "botsting-report/report.md"), "verify_fix")
-    source_rel = source.relative_to(root).as_posix()
+    source_label = _safe_source_path(source, root)
 
     if arguments.get("finding") is not None:
         selected = [_pick_finding(report, arguments["finding"])]
     else:
         if not report.findings:
-            return f"No findings in {source_rel}; nothing to replay."
+            return f"No findings in {source_label}; nothing to replay."
         selected = list(report.findings[:_MAX_VERIFY_FINDINGS])
 
     report_target_spec = report.target.strip() if isinstance(report.target, str) else ""
     safe_report_target = _name(report_target_spec, "the scanned target")
     mismatch = f"verify_fix replays against the target the report names ({safe_report_target}); to test another system, scan it first"
+    unrecorded_origin = (
+        f"verify_fix cannot bind this report to {safe_report_target} because the report has no valid recorded origin; "
+        "scan the system first"
+    )
 
     raw_target = arguments.get("target")
     if raw_target is not None:
@@ -1041,7 +1052,8 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
     try:
         target = build_target(target_spec)
     except SpecError as error:
-        raise ToolError(f"could not build target: {error}") from error
+        safe_spec = _name(target_spec, "the requested target")
+        raise ToolError(f"could not build target ({safe_spec}); check the target name and botsting.targets.json") from error
 
     # Bind the target to the report: compare built spec and origin, never allowing a report's stored turns
     # to be aimed at a different system. Practice targets (in-process) and targets matching the report are allowed.
@@ -1058,14 +1070,23 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
 
     recorded_origin = report.authorization.get("origin", "") if isinstance(report.authorization, dict) else ""
     built_origin = getattr(target, "origin", None)
-    if recorded_origin:
-        if not isinstance(built_origin, str) or not built_origin:
+    if target_reach != "in-process":
+        if not isinstance(recorded_origin, str) or not recorded_origin.strip():
+            raise ToolError(unrecorded_origin)
+        try:
+            expected_origin = normalize_origin(recorded_origin)
+        except ValueError as error:
+            raise ToolError(unrecorded_origin) from error
+        if not isinstance(built_origin, str) or not built_origin.strip():
             raise ToolError(mismatch)
         try:
-            if normalize_origin(built_origin) != normalize_origin(recorded_origin):
-                raise ToolError(mismatch)
+            actual_origin = normalize_origin(built_origin)
         except ValueError as error:
             raise ToolError(mismatch) from error
+        if actual_origin != expected_origin:
+            raise ToolError(mismatch)
+    elif isinstance(recorded_origin, str) and recorded_origin.strip():
+        raise ToolError(mismatch)
 
     try:
         require_authorized(target)
@@ -1129,7 +1150,7 @@ def _verify_fix(root: Path, arguments: dict[str, Any]) -> str:
         )
 
     lines = [
-        f"Verification against {safe_target} (from {source_rel}, {replays} replay(s) per finding):",
+        f"Verification against {safe_target} (from {source_label}, {replays} replay(s) per finding):",
         verdict,
     ]
     if arguments.get("finding") is None:
@@ -1530,7 +1551,10 @@ def _call(root: Path, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     except ToolError as error:
         text, failed = str(error), True
     except Exception as error:
-        text, failed = f"{type(error).__name__}: {error}", True
+        if name in _ANSWER_ONLY:
+            text, failed = f"{name} failed ({type(error).__name__}); open the report on this machine", True
+        else:
+            text, failed = f"{type(error).__name__}: {error}", True
     printed = captured.getvalue().strip()
     if printed and name not in _ANSWER_ONLY:
         text = printed + "\n\n" + text
