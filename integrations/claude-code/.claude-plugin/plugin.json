@@ -12,6 +12,6 @@
     "system prompt leak",
     "tool misuse",
     "chatbot security test",
-    "jailbreak test"
+    "agent authorization testing"
   ]
 }

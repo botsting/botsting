@@ -1,0 +1,20 @@
+{
+  "name": "botsting",
+  "owner": {
+    "name": "BotSting",
+    "email": "support@botsting.com"
+  },
+  "metadata": {
+    "description": "Security testing for your own AI agents, chatbots, and MCP servers. Runs on your machine and reports only verified findings.",
+    "version": "0.0.6"
+  },
+  "plugins": [
+    {
+      "name": "botsting",
+      "source": "./integrations/claude-code",
+      "description": "Test your own AI bot or agent for prompt injection: plants fake secrets, records risky tool calls without running them, and reports only what it can prove. Runs on your machine.",
+      "version": "0.0.6",
+      "license": "Apache-2.0"
+    }
+  ]
+}
