@@ -437,20 +437,32 @@ def test_posix_copy_protection_does_not_expose_group_mode_to_different_group(
             self.st_mode = stat.S_IFREG | mode
             self.st_gid = gid
 
+    # The fakes below must tell `source` from `target` reliably. Compare on the real inode identity recorded
+    # BEFORE patching (os.path.normcase of the absolute path), never on a Path built inside the fake: an earlier
+    # version of this test compared `Path(p) == source` inside the fake and got it wrong, so it asserted a
+    # stripped mode without ever exercising the chown branch.
+    source_key = os.path.normcase(os.path.abspath(source))
+    target_key = os.path.normcase(os.path.abspath(target))
+
+    def which(p: Path) -> str:
+        key = os.path.normcase(os.path.abspath(os.fspath(p)))
+        if key == source_key:
+            return "source"
+        if key == target_key:
+            return "target"
+        raise AssertionError(f"lstat/chown/chmod called on an unexpected path: {p!r}")
+
     monkeypatch.setattr(connect.os, "name", "posix")
 
     # Case 1: chown fails (unprivileged user cannot chgrp back to credential-readers) -> group bits cleared (0600).
     case1_events: list[tuple[str, int]] = []
 
     def fail_chown(p: Path, u: int, g: int) -> None:
+        assert which(p) == "target" and u == -1
         case1_events.append(("chown_attempt", g))
         raise PermissionError("EPERM")
 
-    monkeypatch.setattr(
-        connect.os,
-        "lstat",
-        lambda p: _Stat(0o640, 2001) if p == source else _Stat(0o600, 3002),
-    )
+    monkeypatch.setattr(connect.os, "lstat", lambda p: _Stat(0o640, 2001) if which(p) == "source" else _Stat(0o600, 3002))
     monkeypatch.setattr(connect.os, "chown", fail_chown, raising=False)
     monkeypatch.setattr(connect.os, "chmod", lambda p, m: case1_events.append(("chmod", m)))
     connect._copy_protection(source, target)
@@ -461,14 +473,15 @@ def test_posix_copy_protection_does_not_expose_group_mode_to_different_group(
     target_gid = {"val": 3002}
 
     def fake_lstat(p: Path) -> _Stat:
-        return _Stat(0o640, 2001) if p == source else _Stat(0o600, target_gid["val"])
+        return _Stat(0o640, 2001) if which(p) == "source" else _Stat(0o600, target_gid["val"])
 
     def fake_chown(p: Path, u: int, g: int) -> None:
-        assert u == -1 and g == 2001
+        assert which(p) == "target" and u == -1 and g == 2001
         target_gid["val"] = g
         events.append(("chown", g))
 
     def fake_chmod(p: Path, m: int) -> None:
+        assert which(p) == "target"
         events.append(("chmod", m))
 
     monkeypatch.setattr(connect.os, "lstat", fake_lstat)
