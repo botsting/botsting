@@ -363,11 +363,12 @@ def test_atomic_write_preserves_restricted_permissions_and_creates_private_temp(
         assert res.status == "written"
         assert len(temp_sddls) == 1
         # Neither the temp file at creation nor the final replaced file may inherit ACEs (ID) or Users (BU / S-1-5-32-545).
+        # Windows SDDL abbreviates the built-in Local Administrator SID (RID -500, used on CI runners) as `LA`.
         for sddl in (temp_sddls[0], _windows_dacl_sddl(target)):
             dacl_flags = sddl.split("(", 1)[0]
             assert dacl_flags.startswith("D:") and "P" in dacl_flags, sddl
             assert ";ID;" not in sddl and ";BU)" not in sddl and "S-1-5-32-545" not in sddl, sddl
-            assert sid in sddl, sddl
+            assert sid in sddl or (sid.endswith("-500") and ";LA)" in sddl), sddl
     else:
         os.chmod(cursor_dir, 0o755)
         os.chmod(target, 0o600)
@@ -437,10 +438,7 @@ def test_posix_copy_protection_does_not_expose_group_mode_to_different_group(
             self.st_mode = stat.S_IFREG | mode
             self.st_gid = gid
 
-    # The fakes below must tell `source` from `target` reliably. Compare on the real inode identity recorded
-    # BEFORE patching (os.path.normcase of the absolute path), never on a Path built inside the fake: an earlier
-    # version of this test compared `Path(p) == source` inside the fake and got it wrong, so it asserted a
-    # stripped mode without ever exercising the chown branch.
+    # Compare normalized absolute path keys recorded before monkeypatching `os.name`.
     source_key = os.path.normcase(os.path.abspath(source))
     target_key = os.path.normcase(os.path.abspath(target))
 
