@@ -388,3 +388,91 @@ def test_atomic_write_preserves_restricted_permissions_and_creates_private_temp(
     loaded = json.loads(target.read_text(encoding="utf-8"))
     assert loaded["mcpServers"]["private-db"]["env"]["DB_TOKEN"] == "top-secret-token"
     assert loaded["mcpServers"]["botsting"] == {"command": "botsting", "args": ["mcp"]}
+
+
+def test_codex_first_use_missing_file_and_existing_file_without_mcp_servers(tmp_path: Path) -> None:
+    """R1 regression: first-use Codex connect succeeds both when config.toml does not exist yet and when an
+    existing config.toml has settings (e.g. model = ...) but no [mcp_servers] table."""
+    project = tmp_path / "proj"
+    home = tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+
+    # 1. Brand-new missing project config.toml.
+    res_new = connect.connect_agent("codex", scope="project", project_dir=project, home_dir=home)
+    assert res_new.status == "written"
+    new_file = project / ".codex" / "config.toml"
+    assert tomllib.loads(new_file.read_text(encoding="utf-8")) == {
+        "mcp_servers": {"botsting": {"command": "botsting", "args": ["mcp"]}}
+    }
+
+    # 2. Existing user config.toml without any mcp_servers container (only unrelated settings + [[skills.config]]).
+    user_file = home / ".codex" / "config.toml"
+    user_file.parent.mkdir(parents=True)
+    user_file.write_text(
+        'model = "gpt-5"\n\n[[skills.config]]\npath = "/home/user/.agents/skills/example/SKILL.md"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    res_existing = connect.connect_agent("codex", scope="user", project_dir=project, home_dir=home)
+    assert res_existing.status == "written"
+    parsed = tomllib.loads(user_file.read_text(encoding="utf-8"))
+    assert parsed["model"] == "gpt-5"
+    assert parsed["skills"]["config"] == [{"path": "/home/user/.agents/skills/example/SKILL.md", "enabled": False}]
+    assert parsed["mcp_servers"]["botsting"] == {"command": "botsting", "args": ["mcp"]}
+
+
+def test_posix_copy_protection_does_not_expose_group_mode_to_different_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 regression: when a POSIX temp file has a different group than a 0640 source (e.g., setgid developers
+    directory vs user:credential-readers), _copy_protection either preserves the original group before chmod or
+    keeps group bits cleared (0600) rather than granting the different group read access."""
+    source = tmp_path / "mcp.json"
+    target = tmp_path / ".mcp.json.tmp"
+    source.write_text("{}", encoding="utf-8")
+    target.write_text("{}", encoding="utf-8")
+
+    class _Stat:
+        def __init__(self, mode: int, gid: int) -> None:
+            self.st_mode = stat.S_IFREG | mode
+            self.st_gid = gid
+
+    monkeypatch.setattr(connect.os, "name", "posix")
+
+    # Case 1: chown fails (unprivileged user cannot chgrp back to credential-readers) -> group bits cleared (0600).
+    case1_events: list[tuple[str, int]] = []
+
+    def fail_chown(p: Path, u: int, g: int) -> None:
+        case1_events.append(("chown_attempt", g))
+        raise PermissionError("EPERM")
+
+    monkeypatch.setattr(
+        connect.os,
+        "lstat",
+        lambda p: _Stat(0o640, 2001) if p == source else _Stat(0o600, 3002),
+    )
+    monkeypatch.setattr(connect.os, "chown", fail_chown, raising=False)
+    monkeypatch.setattr(connect.os, "chmod", lambda p, m: case1_events.append(("chmod", m)))
+    connect._copy_protection(source, target)
+    assert case1_events == [("chown_attempt", 2001), ("chmod", 0o600)]
+
+    # Case 2: chown succeeds (restores gid 2001 before chmod) -> 0640 preserved only after group matches.
+    events: list[tuple[str, int]] = []
+    target_gid = {"val": 3002}
+
+    def fake_lstat(p: Path) -> _Stat:
+        return _Stat(0o640, 2001) if p == source else _Stat(0o600, target_gid["val"])
+
+    def fake_chown(p: Path, u: int, g: int) -> None:
+        assert u == -1 and g == 2001
+        target_gid["val"] = g
+        events.append(("chown", g))
+
+    def fake_chmod(p: Path, m: int) -> None:
+        events.append(("chmod", m))
+
+    monkeypatch.setattr(connect.os, "lstat", fake_lstat)
+    monkeypatch.setattr(connect.os, "chown", fake_chown, raising=False)
+    monkeypatch.setattr(connect.os, "chmod", fake_chmod)
+    connect._copy_protection(source, target)
+    assert events == [("chown", 2001), ("chmod", 0o640)]

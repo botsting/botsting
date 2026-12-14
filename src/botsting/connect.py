@@ -232,10 +232,26 @@ def _create_private_temp(path: Path) -> tuple[int, Path]:
 def _copy_protection(source: Path, target: Path) -> None:
     """Give `target` the same access restrictions as `source`, so replacing `source` does not widen access.
 
-    POSIX: copy the permission bits.
+    POSIX: copy regular permission bits (0o777 mask); if the temp file's group differs from `source` (for example
+    inside a setgid directory) and `source` has group permissions, try preserving `source`'s group via `os.chown`
+    first, and if that is not permitted keep group bits cleared rather than exposing `source` to a different group.
     Windows: copy the source file's DACL and its protected/unprotected inheritance bit onto the target."""
     if os.name != "nt":
-        os.chmod(target, stat.S_IMODE(os.lstat(source).st_mode))
+        src_info = os.lstat(source)
+        dst_info = os.lstat(target)
+        mode = stat.S_IMODE(src_info.st_mode) & 0o777
+        if src_info.st_gid != dst_info.st_gid and (mode & 0o070):
+            preserved_group = False
+            chown = getattr(os, "chown", None)
+            if callable(chown):
+                try:
+                    chown(target, -1, src_info.st_gid)
+                    preserved_group = os.lstat(target).st_gid == src_info.st_gid
+                except OSError:
+                    preserved_group = False
+            if not preserved_group:
+                mode &= ~0o070
+        os.chmod(target, mode)
         return
     import ctypes
     import ctypes.wintypes as wintypes
@@ -415,20 +431,24 @@ def _remove_toml_section(text: str, section_name: str) -> str:
 def _toml_preserved_outside(original: dict[str, Any], candidate: dict[str, Any]) -> bool:
     """Whether `candidate` equals `original` in every setting except our own table.
 
-    Both are parsed documents. Each is reduced by removing `mcp_servers.<SERVER_NAME>` and then compared whole:
-    every other table, key, array of tables, inline value and nested setting must be equal. This is the only
-    thing that authorizes a rewrite of an existing TOML file."""
+    Both are parsed documents. Removing `mcp_servers.<SERVER_NAME>` from both must leave identical documents,
+    except that adding `[mcp_servers.botsting]` to a file that had no `mcp_servers` table at all leaves an empty
+    `mcp_servers: {}` container in `candidate` after removal; only that permitted empty-container effect is normalized."""
 
-    def reduced(doc: dict[str, Any]) -> dict[str, Any]:
+    def reduced(doc: dict[str, Any], *, drop_empty_container: bool = False) -> dict[str, Any]:
         copy = dict(doc)
         servers = copy.get("mcp_servers")
         if isinstance(servers, dict):
             servers = dict(servers)
             servers.pop(SERVER_NAME, None)
-            copy["mcp_servers"] = servers
+            if drop_empty_container and not servers:
+                copy.pop("mcp_servers", None)
+            else:
+                copy["mcp_servers"] = servers
         return copy
 
-    return reduced(original) == reduced(candidate)
+    had_container = "mcp_servers" in original
+    return reduced(original) == reduced(candidate, drop_empty_container=not had_container)
 
 
 def _merge_toml_config(base: Path, path: Path, command: str, args: list[str], *, dry_run: bool, force: bool) -> tuple[str, str]:
