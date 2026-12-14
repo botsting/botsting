@@ -218,3 +218,173 @@ def test_cli_connect_print_config_dry_run_and_error_exit(
     (tmp_path / ".cursor" / "mcp.json").write_text("[]", encoding="utf-8")
     assert main(["connect", "--agent", "cursor"]) == EXIT_FAILED
     assert "JSON object" in capsys.readouterr().err
+
+
+def test_codex_force_preserves_array_of_tables_after_botsting_and_refuses_lossy_layouts(tmp_path: Path) -> None:
+    """M1 regression: [[skills.config]] after [mcp_servers.botsting] is preserved on --force, and any
+    uneditable TOML layout whose rewrite would alter anything outside mcp_servers.botsting is refused untouched."""
+    project = tmp_path / "proj"
+    home = tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    target = project / ".codex" / "config.toml"
+    target.parent.mkdir(parents=True)
+
+    # Exact reviewer counterexample: [[skills.config]] directly after [mcp_servers.botsting].
+    original = (
+        "[mcp_servers.botsting]\n"
+        'command = "old-botsting"\n'
+        'args = ["mcp"]\n'
+        "\n"
+        "[[skills.config]]\n"
+        'path = "/home/user/.agents/skills/example/SKILL.md"\n'
+        "enabled = false\n"
+    )
+    target.write_text(original, encoding="utf-8")
+
+    res = connect.connect_agent("codex", scope="project", project_dir=project, home_dir=home, force=True)
+    assert res.status == "written"
+    parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert parsed["mcp_servers"]["botsting"] == {"command": "botsting", "args": ["mcp"]}
+    assert parsed["skills"]["config"] == [{"path": "/home/user/.agents/skills/example/SKILL.md", "enabled": False}]
+
+    # Unsupported inline/multiline layouts where line-based removal would alter or corrupt unrelated settings ->
+    # refused, original left byte-for-byte identical.
+    inline_original = (
+        "[mcp_servers]\n"
+        'other = { command = "npx", args = ["-y", "other"] }\n'
+        'botsting = { command = "old-botsting", args = ["mcp"] }\n'
+    )
+    target.write_text(inline_original, encoding="utf-8")
+    with pytest.raises(connect.ConnectError, match="could not|did not parse|change settings other than"):
+        connect.connect_agent("codex", scope="project", project_dir=project, home_dir=home, force=True)
+    assert target.read_text(encoding="utf-8") == inline_original
+
+    multiline_original = '[mcp_servers.botsting]\ncommand = "old-botsting"\nargs = ["mcp"]\nnote = """\n[unrelated]\n"""\n'
+    target.write_text(multiline_original, encoding="utf-8")
+    with pytest.raises(connect.ConnectError, match="could not|did not parse|change settings other than"):
+        connect.connect_agent("codex", scope="project", project_dir=project, home_dir=home, force=True)
+    assert target.read_text(encoding="utf-8") == multiline_original
+
+
+def _windows_dacl_sddl(path: Path) -> str:
+    """Read a file's DACL as a locale-independent SDDL string on Windows."""
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+
+    sd = ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(str(path), 1, 0x4, None, None, None, None, ctypes.byref(sd))
+    assert rc == 0, f"GetNamedSecurityInfoW failed: {rc}"
+    try:
+        out = ctypes.c_void_p()
+        ok = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 0x4, ctypes.byref(out), None)
+        assert ok
+        try:
+            return ctypes.wstring_at(out.value)
+        finally:
+            kernel32.LocalFree(out)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def test_atomic_write_preserves_restricted_permissions_and_creates_private_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2 regression: replacing an existing credential-bearing config creates the sibling temp file privately
+    BEFORE writing content and preserves the target's restrictive access controls (DACL on Windows, mode on POSIX)."""
+    project = tmp_path / "proj"
+    home = tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    cursor_dir = project / ".cursor"
+    cursor_dir.mkdir()
+    target = cursor_dir / "mcp.json"
+    secret_payload = {
+        "mcpServers": {"private-db": {"command": "node", "args": ["db.js"], "env": {"DB_TOKEN": "top-secret-token"}}}
+    }
+    target.write_text(json.dumps(secret_payload), encoding="utf-8")
+
+    if os.name == "nt":
+        # Grant broad read (`Users:(OI)(CI)R`) on the parent folder, then restrict ONLY the existing config file
+        # to the current user + SYSTEM with inheritance disabled (`icacls /inheritance:r`).
+        sid = connect._windows_current_user_sid()
+        r1 = subprocess.run(
+            ["icacls", str(cursor_dir), "/grant", "*S-1-5-32-545:(OI)(CI)R"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r1.returncode == 0, r1.stderr or r1.stdout
+        r2 = subprocess.run(
+            ["icacls", str(target), "/inheritance:r", "/grant:r", f"*{sid}:F", "*S-1-5-18:F"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r2.returncode == 0, r2.stderr or r2.stdout
+
+        # Spy on _create_private_temp to verify the temp file's DACL is ALREADY protected (D:P, no BU/S-1-5-32-545)
+        # immediately at creation, before any bytes are written.
+        real_create = connect._create_private_temp
+        temp_sddls: list[str] = []
+
+        def spy_create(path: Path) -> tuple[int, Path]:
+            fd, tmp = real_create(path)
+            temp_sddls.append(_windows_dacl_sddl(tmp))
+            return fd, tmp
+
+        monkeypatch.setattr(connect, "_create_private_temp", spy_create)
+
+        res = connect.connect_agent("cursor", scope="project", project_dir=project, home_dir=home)
+        assert res.status == "written"
+        assert len(temp_sddls) == 1
+        # Neither the temp file at creation nor the final replaced file may inherit ACEs (ID) or Users (BU / S-1-5-32-545).
+        for sddl in (temp_sddls[0], _windows_dacl_sddl(target)):
+            dacl_flags = sddl.split("(", 1)[0]
+            assert dacl_flags.startswith("D:") and "P" in dacl_flags, sddl
+            assert ";ID;" not in sddl and ";BU)" not in sddl and "S-1-5-32-545" not in sddl, sddl
+            assert sid in sddl, sddl
+    else:
+        os.chmod(cursor_dir, 0o755)
+        os.chmod(target, 0o600)
+        real_create = connect._create_private_temp
+        temp_modes: list[int] = []
+
+        def spy_create(path: Path) -> tuple[int, Path]:
+            fd, tmp = real_create(path)
+            temp_modes.append(stat.S_IMODE(os.lstat(tmp).st_mode))
+            return fd, tmp
+
+        monkeypatch.setattr(connect, "_create_private_temp", spy_create)
+        res = connect.connect_agent("cursor", scope="project", project_dir=project, home_dir=home)
+        assert res.status == "written"
+        assert temp_modes == [0o600]
+        assert stat.S_IMODE(os.lstat(target).st_mode) == 0o600
+
+    loaded = json.loads(target.read_text(encoding="utf-8"))
+    assert loaded["mcpServers"]["private-db"]["env"]["DB_TOKEN"] == "top-secret-token"
+    assert loaded["mcpServers"]["botsting"] == {"command": "botsting", "args": ["mcp"]}

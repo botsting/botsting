@@ -20,9 +20,11 @@ What it never does
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -37,7 +39,7 @@ from botsting.exits import EXIT_FAILED, EXIT_OK
 
 AGENTS = ("claude", "codex", "cursor", "antigravity")
 SERVER_NAME = "botsting"
-_TOML_TABLE_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+_TOML_TABLE_RE = re.compile(r"^\s*(\[{1,2}[^\]]+\]{1,2})\s*(?:#.*)?$")
 
 
 class ConnectError(ValueError):
@@ -88,16 +90,240 @@ def _check_no_links(base: Path, target: Path) -> None:
         raise ConnectError(f"config directory {target.parent} resolves outside {resolved_base}")
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _windows_current_user_sid() -> str:
+    """The current user's SID as a string, looked up from the process token."""
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        raise ConnectError("could not open the current process token")
+    try:
+        size = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if size.value == 0:
+            raise ConnectError("could not query the current user token size")
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
+            raise ConnectError("could not read the current user from the process token")
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        raw_text = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(raw_text)):
+            raise ConnectError("could not render the current user's identifier")
+        try:
+            rendered = ctypes.wstring_at(raw_text.value)
+            if not rendered:
+                raise ConnectError("current user's identifier was empty")
+            return rendered
+        finally:
+            kernel32.LocalFree(raw_text)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _windows_current_user_only_descriptor() -> Any:
+    """A Windows security descriptor granting only the current user (and SYSTEM) access, with DACL inheritance
+    disabled (`D:P`). Used at file CREATION so a temporary file is never readable by others even before content is
+    written. Caller frees the returned pointer with `kernel32.LocalFree`."""
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    descriptor = ctypes.c_void_p()
+    sid = _windows_current_user_sid()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None
+    ):
+        raise ConnectError("could not build a private security descriptor for the temporary file")
+    return descriptor
+
+
+def _create_private_temp(path: Path) -> tuple[int, Path]:
+    """Create an empty temporary file beside `path` that NO other user can read, before anything is written into it.
+
+    POSIX: opened with mode 0600 (owner read/write only).
+    Windows: created through CreateFileW with a protected (`D:P`) security descriptor granting only the current user
+    and SYSTEM. Mode bits do not restrict Windows ACLs (a fresh file otherwise inherits its folder's access list),
+    so creating the temporary file privately is required to prevent exposing existing credentials.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
+    if os.name != "nt":
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        os.chmod(name, 0o600)
+        return fd, Path(name)
+
+    import ctypes
+    import ctypes.wintypes as wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    GENERIC_WRITE = 0x40000000
+    CREATE_NEW = 1
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    descriptor = _windows_current_user_only_descriptor()
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    try:
+        attributes = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), descriptor, False)
+        for _ in range(100):
+            name = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+            handle = kernel32.CreateFileW(
+                str(name), GENERIC_WRITE, 0, ctypes.byref(attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None
+            )
+            if handle not in (None, INVALID_HANDLE_VALUE):
+                fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+                return fd, name
+            error = ctypes.get_last_error()
+            if error not in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS: try another name
+                raise ConnectError(f"could not create a private temporary file beside {path} (Windows error {error})")
+    finally:
+        kernel32.LocalFree(descriptor)
+    raise ConnectError("could not find a free temporary file name")
+
+
+def _copy_protection(source: Path, target: Path) -> None:
+    """Give `target` the same access restrictions as `source`, so replacing `source` does not widen access.
+
+    POSIX: copy the permission bits.
+    Windows: copy the source file's DACL and its protected/unprotected inheritance bit onto the target."""
+    if os.name != "nt":
+        os.chmod(target, stat.S_IMODE(os.lstat(source).st_mode))
+        return
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.WORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+    SE_FILE_OBJECT = 1
+    DACL_SECURITY_INFORMATION = 0x00000004
+    PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+    UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+    SE_DACL_PROTECTED = 0x1000
+
+    dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        str(source), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+    )
+    if rc != 0:
+        raise ConnectError(f"could not read the access list of {source} (Windows error {rc})")
+    try:
+        control = wintypes.WORD(0)
+        revision = wintypes.DWORD(0)
+        if not advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(control), ctypes.byref(revision)):
+            raise ConnectError(f"could not read security descriptor flags of {source}")
+        flags = DACL_SECURITY_INFORMATION | (
+            PROTECTED_DACL_SECURITY_INFORMATION if (control.value & SE_DACL_PROTECTED) else UNPROTECTED_DACL_SECURITY_INFORMATION
+        )
+        rc = advapi32.SetNamedSecurityInfoW(str(target), SE_FILE_OBJECT, flags, None, None, dacl, None)
+        if rc != 0:
+            raise ConnectError(f"could not apply the access list of {source} to the new file (Windows error {rc})")
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+
+
+def _atomic_write_text(path: Path, text: str, *, existed: bool) -> None:
+    """Replace `path` with `text` without ever exposing existing content more widely than it already is.
+
+    Order matters and is the whole point: (1) create an empty temporary file that no other user can read,
+    (2) write the content while the temporary file is strictly private, (3) if `path` exists, copy its exact
+    access restrictions onto the temporary file (preserving a protected DACL without re-enabling inheritance),
+    (4) move it over `path`. If any step fails, the temporary file is closed and removed and the original is
+    untouched."""
+    fd, tmp = _create_private_temp(path)
+    fd_closed = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd_closed = True
             handle.write(text)
+        if existed:
+            _copy_protection(path, tmp)
         os.replace(tmp, path)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        if not fd_closed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
         raise
 
 
@@ -130,7 +356,8 @@ def _merge_json_config(base: Path, path: Path, command: str, args: list[str], *,
     _check_no_links(base, path)
     desired = {"command": command, "args": list(args)}
     data: dict[str, Any] = {}
-    if path.exists():
+    existed = path.exists()
+    if existed:
         if not path.is_file():
             raise ConnectError(f"{path} exists and is not a regular file")
         try:
@@ -158,25 +385,50 @@ def _merge_json_config(base: Path, path: Path, command: str, args: list[str], *,
     rendered = json.dumps(data, indent=2) + "\n"
     if dry_run:
         return "dry_run", f"would write {path}:\n{_json_snippet(command, args).rstrip()}"
-    _atomic_write_text(path, rendered)
+    _atomic_write_text(path, rendered, existed=existed)
     return "written", f"wrote {SERVER_NAME} entry in {path}"
 
 
 def _remove_toml_section(text: str, section_name: str) -> str:
-    """Remove a single `[section_name]` table block (and any subtable `[section_name.*]`) cleanly."""
+    """Remove one `[section]` table (and its `[section.*]` subtables) from TOML text.
+
+    ANY table header ends a skip, including an array-of-tables header `[[...]]`: before, such a header after our
+    table let the skip run on and delete the rest of the file. This edit is only used to produce a candidate;
+    `_toml_preserved_outside` decides whether the candidate may be written, so a layout this cannot handle
+    correctly is refused rather than written wrongly."""
     out: list[str] = []
     skipping = False
     for line in text.splitlines(keepends=True):
         matched = _TOML_TABLE_RE.match(line)
         if matched:
-            header = matched.group(1).strip()
-            if header == section_name or header.startswith(section_name + "."):
-                skipping = True
+            header = matched.group(1).strip()  # e.g. "[mcp_servers.botsting]", "[mcp_servers.botsting.env]", "[[skills.config]]"
+            inner = header.strip("[]")
+            is_ours = inner == section_name or inner.startswith(section_name + ".")
+            skipping = is_ours
+            if is_ours:
                 continue
-            skipping = False
         if not skipping:
             out.append(line)
     return "".join(out)
+
+
+def _toml_preserved_outside(original: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Whether `candidate` equals `original` in every setting except our own table.
+
+    Both are parsed documents. Each is reduced by removing `mcp_servers.<SERVER_NAME>` and then compared whole:
+    every other table, key, array of tables, inline value and nested setting must be equal. This is the only
+    thing that authorizes a rewrite of an existing TOML file."""
+
+    def reduced(doc: dict[str, Any]) -> dict[str, Any]:
+        copy = dict(doc)
+        servers = copy.get("mcp_servers")
+        if isinstance(servers, dict):
+            servers = dict(servers)
+            servers.pop(SERVER_NAME, None)
+            copy["mcp_servers"] = servers
+        return copy
+
+    return reduced(original) == reduced(candidate)
 
 
 def _merge_toml_config(base: Path, path: Path, command: str, args: list[str], *, dry_run: bool, force: bool) -> tuple[str, str]:
@@ -184,7 +436,8 @@ def _merge_toml_config(base: Path, path: Path, command: str, args: list[str], *,
     desired = {"command": command, "args": list(args)}
     raw = ""
     parsed: dict[str, Any] = {}
-    if path.exists():
+    existed = path.exists()
+    if existed:
         if not path.is_file():
             raise ConnectError(f"{path} exists and is not a regular file")
         try:
@@ -204,23 +457,30 @@ def _merge_toml_config(base: Path, path: Path, command: str, args: list[str], *,
             f"{path} already defines [mcp_servers.{SERVER_NAME}] with different settings; pass --force to replace it"
         )
 
+    # Build the candidate, then PROVE nothing outside the BotSting table changed before it may be written.
+    # The strip-and-append edit below is only a way to produce a candidate; it is never trusted on its own
+    # (a `[[array.of.tables]]` header after our table once made it delete everything that followed).
     base_text = _remove_toml_section(raw, f"mcp_servers.{SERVER_NAME}") if existing is not None else raw
     block = _toml_block(command, args)
     if base_text and not base_text.endswith("\n"):
         base_text += "\n"
     separator = "\n" if base_text.strip() else ""
     updated = base_text + separator + block
-    # Validate the resulting TOML before touching disk.
     try:
         verified = tomllib.loads(updated)
     except tomllib.TOMLDecodeError as exc:
         raise ConnectError(f"generated TOML for {path} did not parse cleanly: {exc}") from exc
     if verified.get("mcp_servers", {}).get(SERVER_NAME) != desired:
         raise ConnectError(f"generated TOML for {path} did not contain the expected {SERVER_NAME} table")
+    if not _toml_preserved_outside(parsed, verified):
+        raise ConnectError(
+            f"refusing to rewrite {path}: the edit would change settings other than [mcp_servers.{SERVER_NAME}] "
+            "(a layout this tool cannot edit safely). Nothing was written. Replace that table by hand with:\n" + block.rstrip()
+        )
 
     if dry_run:
         return "dry_run", f"would append to {path}:\n{block.rstrip()}"
-    _atomic_write_text(path, updated)
+    _atomic_write_text(path, updated, existed=existed)
     return "written", f"wrote [mcp_servers.{SERVER_NAME}] in {path}"
 
 
