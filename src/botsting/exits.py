@@ -26,6 +26,8 @@ the other codes mean is each command's own; the table below is the whole list:
     mcp serve        0
     login            0 the credential was stored; 2 it was not
     logout           0 (2 if the file could not be removed)
+    connect          0 connected, or already connected; 2 a config file could not be read, or
+                     an existing botsting entry was not replaced (no --force)
 
 A script can therefore tell "found nothing" from "could not tell", and a broken
 target can never be mistaken for a fixed one.

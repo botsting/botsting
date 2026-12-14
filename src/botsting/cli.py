@@ -519,6 +519,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_planning(commands)  # login and logout
 
+    from botsting.connect import register as register_connect
+
+    register_connect(commands)  # connect local stdio MCP to coding agents
+
     key = commands.add_parser("harness-key", help="make a key for the drop-in test harness (botsting.harness)")
     key.set_defaults(handler=_harness_key)
 

@@ -53,8 +53,8 @@ def test_every_tool_named_in_skill_exists_in_mcp_server() -> None:
     skill = SKILL_FILE.read_text(encoding="utf-8")
     readme = PLUGIN_README.read_text(encoding="utf-8")
 
-    # Match every `Call <tool>` / `call <tool>` instruction in SKILL.md.
-    called = set(re.findall(r"\b[Cc]all\s+`([a-z][a-z0-9_]*)`", skill))
+    # Match every `Call <tool>` / `call <tool>` and `(or `<tool>` ...)` instruction in SKILL.md.
+    called = set(re.findall(r"(?:\b[Cc]all|\(or)\s+`([a-z][a-z0-9_]*)`", skill))
     assert called, "SKILL.md must reference at least one MCP tool"
     missing = sorted(called - set(TOOLS))
     assert missing == [], f"SKILL.md names unknown MCP tool(s): {missing}"
@@ -64,8 +64,18 @@ def test_every_tool_named_in_skill_exists_in_mcp_server() -> None:
         assert retired not in skill, f"retired tool {retired!r} found in SKILL.md"
         assert retired not in readme, f"retired tool {retired!r} found in plugin README.md"
 
-    # Core workflow tools are referenced and human-only authorization stays explicit.
-    for required in ("doctor", "find_tools", "first_scan", "scan", "read_report", "suggest_fix", "verify_fix"):
+    # Every tool in the Phase 1 workflow (including check_mcp_server and list_attacks) is referenced.
+    for required in (
+        "check_mcp_server",
+        "doctor",
+        "find_tools",
+        "first_scan",
+        "list_attacks",
+        "scan",
+        "read_report",
+        "suggest_fix",
+        "verify_fix",
+    ):
         assert required in called, f"expected {required!r} to be called in SKILL.md"
     assert "Never run `botsting authorize` yourself" in skill
 

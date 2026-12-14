@@ -1,0 +1,3 @@
+[mcp_servers.botsting]
+command = "botsting"
+args = ["mcp"]
