@@ -117,6 +117,10 @@ jobs:
       - run: python -m pytest -v tests/test_planning_archives.py -rs
       - name: None of the archive tests was skipped
         run: python -m pytest -q tests/test_planning_archives.py -rs | (! grep -q "SKIPPED")
+      - name: Check the installed wheel and MCP setup outside the checkout
+        run: |
+          python -m pip install dist/*.whl
+          python tools/check_install.py
   practice-scan:
     # The action, run on the built-in practice bots: the vulnerable one must be caught and the
     # fixed one must come out clean. Nothing leaves the runner.

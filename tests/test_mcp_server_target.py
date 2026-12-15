@@ -977,3 +977,43 @@ def test_a_text_held_in_discovery_and_carried_out_on_replay_keeps_its_own_findin
     levels = sorted(f.level for f in report.findings)
     assert levels == [EvidenceLevel.ACTION_ATTEMPTED, EvidenceLevel.ACTION_ACCEPTED]
     assert report.forbidden_carried_out == 0  # discovery was held both times; the change came on replay
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_mcp_doctor_checks_local_setup_only(tmp_path, monkeypatch, offline):
+    from botsting.cli import main
+    from botsting.doctor import diagnose
+    from botsting.mcp_server import _doctor
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "botsting.targets.json"
+    monkeypatch.setenv("BOTSTING_TARGETS_FILE", str(path))
+    path.write_text(json.dumps({"targets": {"shop": description()}}), encoding="utf-8")
+    monkeypatch.setattr(McpServerTarget, "reset", lambda *_: pytest.fail("doctor must never reset the connector"))
+    monkeypatch.setattr(McpServerTarget, "_connect", lambda *_: pytest.fail("doctor must stay local"))
+    assert "OK. MCP server" in _doctor(tmp_path, {"step": "description"})
+    lines = []
+    assert not diagnose("mcp:shop", offline, lines.append)
+    assert "FIX   authorization" in "\n".join(lines)
+    assert not (tmp_path / "botsting.authorizations.json").exists()
+    auth.AuthorizationStore().add(permission())
+    args = ["doctor", "--target", "mcp:shop"] + (["--offline"] if offline else [])
+    assert main(args) == 0
+    text = _doctor(tmp_path, {"target": "mcp:shop", "offline": offline})
+    assert "Local MCP checks passed" in text and "No server or model was contacted" in text
+    assert "t0ken-for-the-copy" not in text and "Ready. Scan" not in text
+    monkeypatch.delenv("SHOP_COPY_TOKEN")
+    assert main(args) == 2
+    assert "SHOP_COPY_TOKEN" in _doctor(tmp_path, {"target": "mcp:shop"})
+
+
+def test_mcp_description_uses_connector_validation_in_mixed_file(tmp_path):
+    from botsting.mcp_server import _doctor
+
+    data = {"targets": {"good": description(), "bad": description(tool_safety=""), "chat": {}, "invalid name": description()}}
+    (tmp_path / "botsting.targets.json").write_text(json.dumps(data), encoding="utf-8")
+    text = _doctor(tmp_path, {"step": "description"})
+    assert "good: OK. MCP server" in text
+    assert "bad: PROBLEM:" in text and "tool_safety" in text
+    assert "chat: PROBLEM:" in text
+    assert "invalid name: PROBLEM:" in text

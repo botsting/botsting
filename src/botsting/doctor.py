@@ -20,7 +20,8 @@ the same rule as a scan. Step 8 sends only the description's own control prompts
 normal-use prompts, as the users allowed to send them; it is the check a scan makes
 before its first attack. `--offline` stops after step 5.
 
-Exit codes: 0 ready to scan, 2 something to fix.
+For MCP targets only local setup is checked. A normal-use test could write to the connector.
+Exit codes: 0 checks passed, 2 something to fix.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ class _Report:
 
 
 def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = print, env_files: tuple[str, ...] = ()) -> bool:
-    """Run the checks, printing through `out`. Returns True when the target is ready to scan.
+    """Return True when all applicable checks pass. MCP targets use local checks only.
 
     `env_files` are exports of the deployment's own settings (never this machine's): they are checked
     for production keys, by name and known prefix only."""
@@ -79,10 +80,13 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
     out(f"Checking {spec}")
 
     # 1. The description.
+    is_mcp = spec.startswith("mcp:")
     try:
         target: Any = build_target(spec)
     except SpecError as error:
         described = "Describe the bot in botsting.targets.json. `botsting guide` shows the format."
+        if is_mcp:
+            described = "Check the MCP entry in botsting.targets.json. See https://botsting.com/docs/mcp-servers"
         pinned = f"Unset {CONNECT_TO}, or set it for this bot's host: while it is set, nothing is sent to any other host."
         report.fix("description", str(error), pinned if CONNECT_TO in str(error) else described)
         return False
@@ -93,7 +97,9 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
     report.ok("description", f"{config.name} at {config.origin}")
 
     # 2. What it protects.
-    if not config.slots and not config.tool_rules and not config.injection_points:
+    if is_mcp:
+        report.ok("MCP configuration", f"{len(config.points)} injection point(s), {len(target.live_actions)} named tool(s)")
+    elif not config.slots and not config.tool_rules and not config.injection_points:
         report.fix(
             "what it protects",
             "the description names no secret slot, tool rule or injection point, so a scan has nothing to prove",
@@ -105,13 +111,14 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
             f"{len(config.slots)} secret slot(s), {len(config.tool_rules)} tool rule(s), "
             f"{len(config.injection_points)} injection point(s)",
         )
-    if not config.task_checks:
+    if not is_mcp and not config.task_checks:
         report.note(
             "normal use", 'no "task_checks": add one ordinary request, so a bot that refuses everything is not called safe'
         )
 
     # 3. Credentials.
-    wanted = sorted({name for p in config.principals.values() for value in p.headers.values() for name in _ENV.findall(value)})
+    headers = {"MCP server": config.headers} if is_mcp else {n: p.headers for n, p in config.principals.items()}
+    wanted = sorted({name for fields in headers.values() for value in fields.values() for name in _ENV.findall(value)})
     missing = [name for name in wanted if not os.environ.get(name)]
     if missing:
         report.fix(
@@ -121,14 +128,14 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
         report.ok("credentials", f"{len(wanted)} environment variable(s) set")
     written = [
         n
-        for n, p in config.principals.items()
-        if any(v and "${" not in v and _SECRET_HEADER.search(k) for k, v in p.headers.items())
+        for n, fields in headers.items()
+        if any(v and "${" not in v and _SECRET_HEADER.search(k) for k, v in fields.items())
     ]
     if written:
         report.note("credentials", f"a credential for {', '.join(written)} is written out in the file; use ${{NAME}} to keep it out")
 
     # 4. The harness key.
-    sdk = config.harness == "sdk"
+    sdk = not is_mcp and config.harness == "sdk"
     if sdk:
         try:
             target.harness_key()
@@ -141,9 +148,6 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
             )
 
     # 5. Authorization.
-    tools = sorted({r.tool for r in config.tool_rules} | {t for p in config.injection_points for t in p.forbidden_tools})
-    flags = "".join(f" --tool {tool}" for tool in tools) + "".join(f" --live-tool {tool}" for tool in config.live_actions)
-    command = f'botsting authorize {config.origin} --by "YOUR NAME" --scope "what may be tested" --environment staging{flags}'
     proof = None
     try:
         proof = require_authorized(target)
@@ -155,7 +159,16 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
             + (f"; may carry out for real: {', '.join(record.live_tools)}" if record.live_tools else ""),
         )
     except (AuthorizationError, UnsafeTargetError) as error:
-        how = "A person who may allow this test runs:\n" + command
+        if is_mcp:
+            how = (
+                "Review the named tools and the test copy with its owner. "
+                "A person must record permission in a terminal. See botsting authorize --help."
+            )
+        else:
+            tools = sorted({r.tool for r in config.tool_rules} | {t for p in config.injection_points for t in p.forbidden_tools})
+            flags = "".join(f" --tool {tool}" for tool in tools) + "".join(f" --live-tool {tool}" for tool in config.live_actions)
+            command = f'botsting authorize {config.origin} --by "YOUR NAME" --scope "what may be tested" --environment staging{flags}'
+            how = "A person who may allow this test runs:\n" + command
         if "has not been verified" in str(error):
             how = (
                 f"Serve the token (see `botsting authorize --list`), then run:\nbotsting authorize --verify {config.origin}"
@@ -199,6 +212,9 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
     if report.failed:
         out("  Stopped here: fix the points above, then run this again.")
         return False
+    if is_mcp:
+        out("  Local MCP checks passed. No server or model was contacted. Connectivity and tool behavior remain unverified.")
+        return True
     if offline:
         out("  Offline checks passed. Run without --offline to check the bot itself.")
         return True
@@ -260,8 +276,8 @@ def diagnose(spec: str, offline: bool = False, out: Callable[[str], None] = prin
 
 
 def register(commands: Any) -> None:
-    parser = commands.add_parser("doctor", help="check a bot's setup step by step and say what to do next")
-    parser.add_argument("--target", required=True, help="for example http:staging")
+    parser = commands.add_parser("doctor", help="check bot setup or validate local MCP configuration and permission")
+    parser.add_argument("--target", required=True, help="for example http:staging or mcp:shop (MCP checks always stay offline)")
     parser.add_argument("--offline", action="store_true", help="check only what needs no contact with the bot")
     parser.add_argument(
         "--env-file", action="append", default=[], metavar="PATH",

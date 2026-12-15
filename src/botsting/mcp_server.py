@@ -70,6 +70,10 @@ assistant proposes each change as a diff for the developer to approve, and does 
 scan anything but the built-in practice bots until the developer has recorded an
 authorization themselves.
 
+For an MCP server, skip to section 6. To validate an existing configuration,
+call doctor with step "description". Use target "mcp:NAME" for local setup
+and permission checks. Neither step contacts the server or a model.
+
 ## 1. Find the pieces
 - The web app object and the chat endpoint (path, request body, where the reply is).
 - How the bot knows who is talking (a header, a token, a field in the body).
@@ -299,6 +303,7 @@ def _find_tools(root: Path, arguments: dict[str, Any]) -> str:
 
 
 def _check_description(root: Path, arguments: dict[str, Any]) -> str:
+    from botsting.targets import mcp_server as mcp_target
     from botsting.targets.http import TargetConfigError, parse_config
 
     path = _inside(root, str(arguments.get("file", "botsting.targets.json")))
@@ -317,7 +322,15 @@ def _check_description(root: Path, arguments: dict[str, Any]) -> str:
             lines.append(f"{name}: not in the file (it has: {', '.join(sorted(targets))})")
             continue
         try:
-            config = parse_config(name, targets[name])
+            entry = targets[name]
+            if isinstance(entry, dict) and entry.get("kind") == mcp_target.KIND:
+                connector = mcp_target.parse_config(name, entry)
+                lines.append(
+                    f"{name}: OK. MCP server at {connector.origin}, {len(connector.points)} injection point(s). "
+                    f"Run doctor with target mcp:{name} to check local setup and authorization."
+                )
+                continue
+            config = parse_config(name, entry)
         except TargetConfigError as error:
             lines.append(f"{name}: PROBLEM: {error}")
             continue
@@ -1339,7 +1352,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
     "doctor": (
         "One step-by-step setup tool: read the setup guide (step: 'guide', or call with no arguments), check a target "
         "description in botsting.targets.json (step: 'description'), check whether a person has authorized an origin "
-        "(step: 'authorization'), or check a target's full setup step by step (step: 'all' with target). Sends nothing "
+        "(step: 'authorization'), or check setup (step: 'all' with target). MCP targets use local checks only. Sends nothing "
         "hostile, nothing at all without an authorization, and never creates an authorization.",
         _text_schema(
             {
@@ -1348,7 +1361,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[Path, dict[str, Any]], str
                     "enum": ["all", "guide", "description", "authorization"],
                     "description": "Which setup step to run: 'guide' (how to wire a bot), 'description' (validate botsting.targets.json), 'authorization' (check authorization for an origin), or 'all' (full step-by-step check for a target). Defaults from the arguments provided, or 'guide' when none are given.",
                 },
-                "target": {"type": "string", "description": "Target for step 'all', for example http:staging or toy:vulnerable"},
+                "target": {"type": "string", "description": "Target for step 'all', for example mcp:shop, http:staging or toy:vulnerable"},
                 "offline": {"type": "boolean", "description": "With target: only run checks that need no contact with the bot"},
                 "file": {"type": "string", "description": "With step 'description': target file inside the project. Default: botsting.targets.json"},
                 "name": {"type": "string", "description": "With step 'description': one target name; default: all of them"},

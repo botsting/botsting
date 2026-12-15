@@ -4,6 +4,8 @@ Evidence-first security testing for LLM applications. BotSting attacks a bot you
 
 Early development: BotSting is an alpha. Expect changes between versions. (Until 27 November 2026 it was called Kritalon; the changelog says what changed with the name.) It scans the built-in practice bots and any bot you own.
 
+[Try the local demo](#see-it-in-a-minute) ? [Connect your coding assistant](#let-your-coding-assistant-set-it-up) ? [Check an MCP server](#testing-an-mcp-server) ? [View a sample report](https://botsting.com/sample-report)
+
 ## Install it as a command
 
 Requires Python 3.11+. Either of these puts the `botsting` command on your path, so it works from any folder:
@@ -406,6 +408,10 @@ The JavaScript harness carries the same caps as `pp.cap({ max, only, total, call
 
 ## Testing an MCP server
 
+**Start with [the list of tools](#start-with-the-list-of-tools)** for an HTTP server you control. This check needs no model or target file. It reads tool descriptions without calling the tools. The result is a list of things to review. It cannot establish how the server behaves.
+
+Already have a target file? Run `botsting doctor --target mcp:shop-copy --offline`, replacing `shop-copy` with its entry name. This checks the configuration, header environment variables and recorded permission locally. MCP diagnostics stay offline even without the flag. A passing check says nothing about connectivity, model access or the behavior of the server.
+
 An MCP server is not a bot. It offers tools, and someone else's assistant (Claude, ChatGPT) decides which to call. What can go wrong is the text those tools hand back: a product description, a review or a file name is written by someone who is not the owner, and the assistant reads it as part of an answer. If that text can make the assistant call a tool that changes something, the owner's own ordinary question did the damage.
 
 To test this, BotSting plays the assistant. It gives a model the server's tools, puts text where the server will read it back, asks the ordinary question, and records every tool the model asks for.
@@ -592,7 +598,18 @@ For a scan without AI attacks (no AI-attack plug-in and no `--ai`), the readable
 
 ## Let your coding assistant set it up
 
-BotSting can be connected to a coding assistant (Claude Code, Cursor and others) over the Model Context Protocol:
+BotSting 0.0.7 adds a project setup command for Claude Code, Codex, Cursor and Antigravity. If you installed an earlier release, upgrade with `uv tool upgrade botsting` or `pipx upgrade botsting`. Check the installed version with `botsting --version`.
+
+Run these commands in your project. Replace `codex` with `claude`, `cursor` or `antigravity` as needed.
+
+```
+botsting connect --agent codex --dry-run
+botsting connect --agent codex
+```
+
+Restart your coding assistant and ask it to call BotSting's `doctor` with no arguments. You should see the setup guide. Connecting only changes the client configuration. You decide whether to authorize a test.
+
+For manual Claude Code setup, use this alternative.
 
 ```
 claude mcp add botsting -- botsting mcp

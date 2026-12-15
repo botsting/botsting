@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.7 (alpha)
+
+- Connect a project to Claude Code, Codex, Cursor or Antigravity with `botsting connect`. Preview changes with `--dry-run`.
+- The assistant's `doctor` now includes the guide, description and permission checks. It replaces the separate `setup_guide`, `check_description` and `authorization_status` tools. Refresh your client after upgrading.
+- The assistant can list available packs, summarize findings, suggest a fix and verify it against the recorded target. A person still controls authorization.
+- MCP configurations now use the connector parser in the assistant. Local setup checks validate header variables and permission without contacting the server or model. Fixed invalid authorization examples in setup output and integration guides.
+
 ## 0.0.6 (alpha)
 
 **`botsting.guard`: close what a scan of an MCP server found, in the server's own code.** Standard library only. `session.outside(text, source)` marks text someone else wrote, with a mark made for that call that a line inside cannot imitate. `await session.hold(tool, arguments, confirm_token, preview=..., ask=...)` makes a change wait for the person: their yes through the client when `ask` is given, otherwise a preview and a one-use `confirm_token` that expires after five minutes; after a session has read outside text, a token alone no longer carries a change out (a model can repeat a call itself). A value planted in each marked text trips the wire if it turns up whole in a later call's arguments: plainly or re-cased anywhere, and in the other forms BotSting's matcher reads within the first 16,000 characters, against the session's 100 most recent marked texts. A refusal is to be returned as an error result. The tests show it with BotSting's own scan: against a stand-in shop and an assistant that obeys planted text and repeats held calls, the change is carried out without the guard and turned down with it. It has not yet been used in a real server.

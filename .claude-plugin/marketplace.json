@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Security testing for your own AI agents, chatbots, and MCP servers. Runs on your machine and reports only verified findings.",
-    "version": "0.0.6"
+    "version": "0.0.7"
   },
   "plugins": [
     {
       "name": "botsting",
       "source": "./integrations/claude-code",
       "description": "Test your own AI bot or agent for prompt injection: plants fake secrets, records risky tool calls without running them, and reports only what it can prove. Runs on your machine.",
-      "version": "0.0.6",
+      "version": "0.0.7",
       "license": "Apache-2.0"
     }
   ]

@@ -316,6 +316,8 @@ def _server_call(raw: object, where: str) -> ServerCall:
 
 
 def parse_config(name: str, raw: Mapping[str, Any], digest: str = "") -> McpServerConfig:
+    if not _NAME.fullmatch(name):
+        raise TargetConfigError("a target name may use only letters, digits, - and _")
     where = f"target {name!r}"
     if not isinstance(raw, Mapping) or raw.get("kind") != KIND:
         raise TargetConfigError(f"{where} is not described as an MCP server (\"kind\": \"{KIND}\")")
@@ -447,8 +449,6 @@ def parse_config(name: str, raw: Mapping[str, Any], digest: str = "") -> McpServ
 
 
 def load_config(name: str) -> McpServerConfig:
-    if not _NAME.fullmatch(name):
-        raise TargetConfigError("a target name may use only letters, digits, - and _")
     path = targets_file()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

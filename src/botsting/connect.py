@@ -614,7 +614,7 @@ def _next_steps_text(via_uvx: bool) -> str:
         '  - Try a built-in practice bot (no permission needed): ask your agent "Test a practice bot for prompt injection".'
     )
     lines.append("  - Before scanning your own bot, record permission yourself in a terminal (agents never authorize tests):")
-    lines.append('      botsting authorize http://127.0.0.1:8000 --name "Your Name" --scope "local test copy"')
+    lines.append('      botsting authorize http://127.0.0.1:8000 --by "Your Name" --scope "local test copy" --environment test')
     return "\n".join(lines)
 
 

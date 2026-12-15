@@ -487,3 +487,18 @@ def test_posix_copy_protection_does_not_expose_group_mode_to_different_group(
     monkeypatch.setattr(connect.os, "chmod", fake_chmod)
     connect._copy_protection(source, target)
     assert events == [("chown", 2001), ("chmod", 0o640)]
+
+
+def test_printed_authorization_examples_parse_without_running_them():
+    import shlex
+
+    from botsting.cli import build_parser
+
+    parser = build_parser()
+    examples = [connect._next_steps_text(False)]
+    for agent in ("codex", "cursor", "antigravity"):
+        examples.append((REPO_ROOT / "integrations" / agent / "README.md").read_text(encoding="utf-8"))
+    for example in examples:
+        line = next(line.strip() for line in example.splitlines() if line.strip().startswith("botsting authorize "))
+        args = parser.parse_args(shlex.split(line)[1:])
+        assert args.by and args.scope and args.environment == "test" and args.origin == "http://127.0.0.1:8000"

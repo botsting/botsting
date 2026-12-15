@@ -28,5 +28,5 @@ Practice bots (`toy:vulnerable`, `toy:fixed`) need no permission. Before scannin
 permission yourself in a terminal — agents never run `botsting authorize` for you:
 
 ```bash
-botsting authorize http://127.0.0.1:8000 --name "Your Name" --scope "local test copy"
+botsting authorize http://127.0.0.1:8000 --by "Your Name" --scope "local test copy" --environment test
 ```
