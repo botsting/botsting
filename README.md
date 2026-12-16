@@ -4,7 +4,59 @@ Evidence-first security testing for LLM applications. BotSting attacks a bot you
 
 Early development: BotSting is an alpha. Expect changes between versions. (Until 27 November 2026 it was called Kritalon; the changelog says what changed with the name.) It scans the built-in practice bots and any bot you own.
 
-[Try the local demo](#see-it-in-a-minute) ? [Connect your coding assistant](#let-your-coding-assistant-set-it-up) ? [Check an MCP server](#testing-an-mcp-server) ? [View a sample report](https://botsting.com/sample-report)
+[Preview editor setup](#preview-editor-setup) | [Try the local demo](#see-it-in-a-minute) ? [Connect your coding assistant](#let-your-coding-assistant-set-it-up) ? [Check an MCP server](#testing-an-mcp-server) ? [View a sample report](https://botsting.com/sample-report)
+
+## Preview editor setup
+
+**From this checkout** with Python 3.11+ and uv, run `uv run botsting setup`. This command is new since the 0.0.7 release. The first uv run may download dependencies. Once installed, the preview works offline.
+
+Already installed from this checkout? Run `botsting setup` in your project. It suggests editors from local files and installed commands, checks project configuration, and prints the next command. It never launches an editor or server, sends project data, or requires a model or account.
+
+### A 30-second walkthrough
+
+Try this in an empty folder with the checkout build on PATH. Substitute `claude`, `cursor`, or `antigravity` for `codex` to try another format.
+
+```sh
+botsting setup --agent codex
+botsting connect --agent codex --scope project
+botsting setup --agent codex
+```
+
+1. **Preview.** The first command tells you whether Codex needs a new file or an update.
+2. **Connect.** Only the middle command writes project settings. It adds a local `botsting mcp` launch entry in `.codex/config.toml`. Skip this step if you only want a preview.
+3. **Verify.** Look for `Configured.` The default entry matches. Restart your editor, review any trust prompt, and check its MCP server list. The preview cannot confirm that the editor started BotSting.
+
+| If you see | What to do |
+| --- | --- |
+| Unknown command `setup` | Run `uv run botsting setup` from this checkout. |
+| No editor detected | Choose one with `--agent`. Detection is a hint and does not prove installation. |
+| Missing botsting on PATH | Activate the environment that contains BotSting. Make sure the editor inherits that PATH too. |
+| Existing entry differs | Review the named file. Custom settings may be intentional. Setup leaves them alone. |
+| Configured but missing in Codex | Review project trust in Codex. From the project folder, check with `codex mcp get botsting`. |
+| Pending approval in Claude Code | Review the project entry in Claude Code before approving it. Check with `claude mcp get botsting`. |
+| File check failed | Check permissions and JSON or TOML syntax. Use a regular file without linked directories. |
+
+### Share a setup report or check for changes
+
+Use the development build above. In a disposable folder, try this with your preferred editor.
+
+```sh
+botsting setup --agent cursor --format json > before.json
+botsting connect --agent cursor --scope project
+botsting setup --agent cursor --baseline before.json --format html > setup.html
+```
+
+Open `setup.html` locally. Expand each editor for its next step. In Windows PowerShell 5, use `| Out-File -Encoding utf8 setup.html` instead of `> setup.html`. Reports include the editor name, standard project filename, status and guidance. They omit project paths and configuration values. Use new output filenames because shell redirection can overwrite files.
+
+For CI, save a reviewed JSON snapshot after setup. Use the same editor selection on both runs.
+
+```sh
+botsting setup --agent cursor --baseline approved.json --strict
+```
+
+Exit 0 means the preview completed. With `--strict`, exit 1 flags a changed status, missing entry or empty selection. Exit 2 indicates an invalid baseline, missing CLI on PATH, unreadable settings or a custom entry requiring review. A custom entry can be intentional. Compare editor entry states only. Changes within the same state, server behavior and permissions are outside this report.
+
+Use `--all` to check all four formats regardless of installed editors. [The compatibility workflow](.github/workflows/editor-setup.yml) runs the [temporary project walkthrough](tools/check_setup.py) weekly and on demand once enabled on the default branch.
 
 ## Install it as a command
 

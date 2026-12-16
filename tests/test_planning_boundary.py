@@ -212,5 +212,5 @@ def test_the_only_strings_handed_to_the_runners_channel_come_from_an_action():
 def test_the_change_adds_no_dependency_and_no_entry_point():
     project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["dependencies"] == ["httpx>=0.27"]
-    assert project["scripts"] == {"botsting": "botsting.cli:main"}
+    assert project["scripts"] == {"botsting": "botsting.entry:main"}
     assert "entry-points" not in project

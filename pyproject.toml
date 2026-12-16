@@ -1,6 +1,6 @@
 [project]
 name = "botsting"
-version = "0.0.7"
+version = "0.0.8.dev0"
 description = "Evidence-first security testing for LLM applications: report what was proven, not what looked bad."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,7 +33,7 @@ claude-agent = ["claude-agent-sdk~=0.2.187"]
 anthropic = ["anthropic>=2,<3"]
 
 [project.scripts]
-botsting = "botsting.cli:main"
+botsting = "botsting.entry:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

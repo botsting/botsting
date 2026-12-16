@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Preview editor settings offline with `botsting setup`. Export a standalone HTML report or a JSON snapshot, compare setup states, and use strict exit codes in CI.
+- Show a reinstall hint when httpx is missing.
+
 ## 0.0.7 (alpha)
 
 - Connect a project to Claude Code, Codex, Cursor or Antigravity with `botsting connect`. Preview changes with `--dry-run`.

@@ -20,8 +20,11 @@ def main() -> None:
 
         assert run("--version").strip() == f"botsting {VERSION}"
         for agent in ("claude", "codex", "cursor", "antigravity"):
+            assert f"botsting connect --agent {agent}" in run("setup", "--agent", agent)
             assert "dry_run" in run("connect", "--agent", agent, "--dry-run")
         assert not list(Path(folder).iterdir()), "dry-run changed the project"
+        assert json.loads(run("setup", "--all", "--format", "json"))["schema"] == "botsting.setup.v1"
+        assert run("setup", "--all", "--format", "html").count("<details open>") == 4
         messages = [
             {"id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "clientInfo": {"name": "install-check", "version": "1"}, "capabilities": {},

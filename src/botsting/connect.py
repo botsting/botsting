@@ -46,6 +46,10 @@ class ConnectError(ValueError):
     """A config file could not be read, validated, or written safely."""
 
 
+class ConfigConflict(ConnectError):
+    """The editor already has a different BotSting entry."""
+
+
 @dataclass(frozen=True)
 class ConnectResult:
     agent: str
@@ -395,7 +399,7 @@ def _merge_json_config(base: Path, path: Path, command: str, args: list[str], *,
     if existing == desired:
         return "unchanged", f"{SERVER_NAME} is already configured in {path}"
     if existing is not None and not force:
-        raise ConnectError(f"{path} already defines mcpServers.{SERVER_NAME} with different settings; pass --force to replace it")
+        raise ConfigConflict(f"{path} already defines mcpServers.{SERVER_NAME} with different settings; pass --force to replace it")
 
     servers[SERVER_NAME] = desired
     rendered = json.dumps(data, indent=2) + "\n"
@@ -473,7 +477,7 @@ def _merge_toml_config(base: Path, path: Path, command: str, args: list[str], *,
     if existing == desired:
         return "unchanged", f"{SERVER_NAME} is already configured in {path}"
     if existing is not None and not force:
-        raise ConnectError(
+        raise ConfigConflict(
             f"{path} already defines [mcp_servers.{SERVER_NAME}] with different settings; pass --force to replace it"
         )
 

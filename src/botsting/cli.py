@@ -302,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Evidence-first security testing for LLM applications.\n\n"
             "Start here:\n"
+            "  botsting setup                             preview editor setup offline\n"
             "  botsting demo                              see it work on a built-in practice bot, in a minute\n"
             "  botsting guide                             the lines to add to your own bot\n"
             "  botsting scan http://localhost:8000/chat   scan your own bot, at its chat address\n"
@@ -520,7 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
     register_planning(commands)  # login and logout
 
     from botsting.connect import register as register_connect
+    from botsting.setup import register as register_setup
 
+    register_setup(commands)
     register_connect(commands)  # connect local stdio MCP to coding agents
 
     key = commands.add_parser("harness-key", help="make a key for the drop-in test harness (botsting.harness)")

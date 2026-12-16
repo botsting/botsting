@@ -26,6 +26,7 @@ the other codes mean is each command's own; the table below is the whole list:
     mcp serve        0
     login            0 the credential was stored; 2 it was not
     logout           0 (2 if the file could not be removed)
+    setup            0 preview complete; 1 strict mismatch; 2 missing CLI, invalid baseline or settings need review
     connect          0 connected, or already connected; 2 a config file could not be read, or
                      an existing botsting entry was not replaced (no --force)
 
