@@ -6,7 +6,7 @@ Can you tell whether your editor will pick up an MCP project file? We are lookin
 
 ## Participant walkthrough
 
-Use a development build that includes setup. The PyPI 0.0.7 release does not include this preview. From the pilot checkout, run `uv tool install .` in an isolated test environment. Installation can download packages.
+Use BotSting 0.0.8 or later (`uv tool install botsting` in an isolated test environment). The 0.0.7 release does not include `setup`. Installation can download packages.
 
 1. Make an empty project in a disposable directory. Record your OS, editor, version and start time.
 2. Run `botsting setup`. Record the time to the first useful result and what you think it checked.
@@ -29,7 +29,7 @@ Use a development build that includes setup. The PyPI 0.0.7 release does not inc
 
 Recruit across all four editors, including at least two Windows and two macOS or Linux users. Record counts as well as percentages. Ten people cannot establish a 95% population success rate. Collect no raw project data. Keep editor recognition and a running connection separate in results.
 
-Local Windows evidence for 0.0.8.dev0 covers Python 3.11 to 3.13. Codex recognized the entry in a trusted disposable project. Claude Code awaited approval. Cursor and Antigravity still need native checks. Confirm the hosted matrix and publish the exact release version before posting public installation instructions.
+Local Windows evidence for 0.0.8 covers Python 3.11 to 3.13. Codex recognized the entry in a trusted disposable project. Claude Code awaited approval. Cursor and Antigravity still need native checks. Confirm the hosted matrix and publish the exact release version before posting public installation instructions.
 
 ## Announcement draft for after release
 

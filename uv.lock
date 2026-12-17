@@ -465,7 +465,7 @@ wheels = [
 
 [[package]]
 name = "botsting"
-version = "0.0.8.dev0"
+version = "0.0.8"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

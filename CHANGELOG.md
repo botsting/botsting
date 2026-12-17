@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.8 (alpha)
 
 - Preview editor settings offline with `botsting setup`. Export a standalone HTML report or a JSON snapshot, compare setup states, and use strict exit codes in CI.
 - Show a reinstall hint when httpx is missing.

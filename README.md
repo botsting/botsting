@@ -4,17 +4,17 @@ Evidence-first security testing for LLM applications. BotSting attacks a bot you
 
 Early development: BotSting is an alpha. Expect changes between versions. (Until 27 November 2026 it was called Kritalon; the changelog says what changed with the name.) It scans the built-in practice bots and any bot you own.
 
-[Preview editor setup](#preview-editor-setup) | [Try the local demo](#see-it-in-a-minute) ? [Connect your coding assistant](#let-your-coding-assistant-set-it-up) ? [Check an MCP server](#testing-an-mcp-server) ? [View a sample report](https://botsting.com/sample-report)
+[Preview editor setup](#preview-editor-setup) | [Try the local demo](#see-it-in-a-minute) | [Connect your coding assistant](#let-your-coding-assistant-set-it-up) | [Check an MCP server](#testing-an-mcp-server) | [View a sample report](https://botsting.com/sample-report)
 
 ## Preview editor setup
 
-**From this checkout** with Python 3.11+ and uv, run `uv run botsting setup`. This command is new since the 0.0.7 release. The first uv run may download dependencies. Once installed, the preview works offline.
+**Install or upgrade** with Python 3.11+: `uv tool install botsting` (or `pipx install botsting`), then run `botsting setup`. The command needs BotSting 0.0.8 or later. Installing downloads packages; once installed, the preview works offline.
 
-Already installed from this checkout? Run `botsting setup` in your project. It suggests editors from local files and installed commands, checks project configuration, and prints the next command. It never launches an editor or server, sends project data, or requires a model or account.
+Run `botsting setup` in your project. It suggests editors from local files and installed commands, checks project configuration, and prints the next command. It never launches an editor or server, sends project data, or requires a model or account.
 
 ### A 30-second walkthrough
 
-Try this in an empty folder with the checkout build on PATH. Substitute `claude`, `cursor`, or `antigravity` for `codex` to try another format.
+Try this in an empty folder with BotSting 0.0.8 or later on PATH. Substitute `claude`, `cursor`, or `antigravity` for `codex` to try another format.
 
 ```sh
 botsting setup --agent codex
@@ -28,7 +28,7 @@ botsting setup --agent codex
 
 | If you see | What to do |
 | --- | --- |
-| Unknown command `setup` | Run `uv run botsting setup` from this checkout. |
+| Unknown command `setup` | Upgrade with `uv tool upgrade botsting` or `pipx upgrade botsting`. Setup needs 0.0.8 or later. |
 | No editor detected | Choose one with `--agent`. Detection is a hint and does not prove installation. |
 | Missing botsting on PATH | Activate the environment that contains BotSting. Make sure the editor inherits that PATH too. |
 | Existing entry differs | Review the named file. Custom settings may be intentional. Setup leaves them alone. |
@@ -38,7 +38,7 @@ botsting setup --agent codex
 
 ### Share a setup report or check for changes
 
-Use the development build above. In a disposable folder, try this with your preferred editor.
+Use BotSting 0.0.8 or later. In a disposable folder, try this with your preferred editor.
 
 ```sh
 botsting setup --agent cursor --format json > before.json
@@ -650,7 +650,7 @@ For a scan without AI attacks (no AI-attack plug-in and no `--ai`), the readable
 
 ## Let your coding assistant set it up
 
-BotSting 0.0.7 adds a project setup command for Claude Code, Codex, Cursor and Antigravity. If you installed an earlier release, upgrade with `uv tool upgrade botsting` or `pipx upgrade botsting`. Check the installed version with `botsting --version`.
+BotSting 0.0.7 added `botsting connect` and 0.0.8 added `botsting setup` for Claude Code, Codex, Cursor and Antigravity. If you installed an earlier release, upgrade with `uv tool upgrade botsting` or `pipx upgrade botsting`. Check the installed version with `botsting --version`.
 
 Run these commands in your project. Replace `codex` with `claude`, `cursor` or `antigravity` as needed.
 
