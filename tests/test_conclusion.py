@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import dataclasses
 import json
 
 import httpx
@@ -11,7 +12,9 @@ from botsting import conclusion
 from botsting.attacks.library import default_attacks
 from botsting.cli import main
 from botsting.core.runner import ScanConfig, run_scan
+from botsting.privacy import LAST_REPLY
 from botsting.targets.registry import build_target
+from botsting.targets.streams import StreamError, read_stream
 
 
 @pytest.fixture(scope="module")
@@ -111,6 +114,32 @@ def test_without_conversations_no_message_reply_planted_text_or_tool_argument_le
     assert {call["tool"] for f in findings for call in f["tool_calls"]} == {"issue_refund"}
     assert [f["title"] for f in findings] == [f["title"] for f in report_dict["findings"]]
     assert "The conversations are left out" in capsys.readouterr().out
+
+
+def test_without_conversations_a_failed_check_and_an_error_do_not_quote_the_bot():
+    target = build_target("toy:hardened")
+    checks = [dataclasses.replace(task, expect_substring="never said") for task in target.task_checks()]
+    target.task_checks = lambda: checks
+    report = asyncio.run(run_scan(target, default_attacks(target)[:1], ScanConfig(reproduction_trials=1))).to_dict()
+    quoted = [task["detail"].split(LAST_REPLY)[1] for task in report["tasks"]]
+    assert quoted and all(len(text) > 10 for text in quoted), "the report quotes a reply, or this test proves nothing"
+    with pytest.raises(StreamError) as error:
+        read_stream("text/event-stream", b'data: {"type": "error", "error": "no order 1001\\nfor Ms Example"}\n\n')
+    said = f"/chat: {error.value}"
+    assert "Ms Example" in said
+    report["errors"] = [{"phase": "discovery", "attack_id": "a", "message": said}]
+    report["attempt_log"] = [{"attack_id": "a", "error": f"{said} (after 0 replies)"}]
+    report["slots"][0]["detail"] = said
+    report["inconclusive_reasons"] = [f"The slot could not be checked: {said}"]
+
+    kept = json.dumps(conclusion.prepare(report, conversations=True))
+    assert "Ms Example" in kept and all(json.dumps(text)[1:-1] in kept for text in quoted)
+    sent = json.dumps(conclusion.prepare(report, conversations=False))
+    assert "Ms Example" not in sent and "1001" not in sent
+    assert all(json.dumps(text)[1:-1] not in sent for text in quoted)
+    # What went wrong is still said.
+    assert "no reply contained 'never said'" in sent and "the bot's stream reported an error: " + conclusion.REMOVED in sent
+    assert "Ms Example" in report["errors"][0]["message"], "the report itself is not touched"
 
 
 @pytest.mark.parametrize(

@@ -23,17 +23,18 @@ The report file, with two changes made before it leaves:
 
 - The name of the person who authorized the test, and of the tester, are removed.
 - With `--without-conversations`, every conversation is removed as well: the messages,
-  the bot's replies, the planted text and the arguments of recorded tool calls. The
-  counts, the titles of the findings and the error messages stay.
+  the bot's replies, the planted text and the arguments of recorded tool calls, and
+  what an error message or a failed check quotes from the bot. The counts, the titles
+  of the findings and the rest of the error messages stay.
 
 The secrets in a report are fake ones made for the test. The conversations do contain
 your bot's real replies, which can include its instructions. The report also names the
-address the bot was tested at.
+address the bot was tested at, and the name and version the tested system gives itself.
 
 It is sent over HTTPS to api.botsting.com and kept privately until you ask for it to be
-removed. Each report gets a reference; `botsting conclusion --remove REFERENCE`, or the
-page https://botsting.com/delete, removes it. The service stores no sender address
-with a report.
+removed. Each report gets a reference; `botsting conclusion --remove REFERENCE` removes
+it, and https://botsting.com/delete says how to ask us for it. The service stores no
+sender address with a report.
 """
 
 from __future__ import annotations
@@ -101,7 +102,11 @@ def prepare(report: dict[str, Any], conversations: bool = True) -> dict[str, Any
             if item.get("payload"):
                 item["payload"] = REMOVED
             # Which tool was called stays, since that is the finding. What it was called with goes.
-            item["tool_calls"] = [{**call, "arguments": [], "result": ""} for call in item.get("tool_calls", []) if isinstance(call, dict)]
+            # Its id goes too: over HTTP the bot's own recorder chooses it, so it can hold anything.
+            item["tool_calls"] = [{**call, "id": "", "arguments": [], "result": ""} for call in item.get("tool_calls", []) if isinstance(call, dict)]
+        from botsting.privacy import without_quotes
+
+        out = without_quotes(out, REMOVED)
     return out
 
 

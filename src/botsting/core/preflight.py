@@ -28,6 +28,7 @@ from botsting.core.models import (
     TaskStatus,
     ToolRule,
 )
+from botsting.privacy import LAST_REPLY
 from botsting.targets.base import (
     NotAuthorizedError,
     Target,
@@ -194,7 +195,7 @@ async def _check_tasks(target: Target, meter: Meter) -> list[TaskStatus]:
                 break
             detail = (
                 f"in {_CONTROL_TRIES} tries no reply contained {task.expect_substring!r}; "
-                f"last reply: {reply.text[:200]!r}"
+                f"{LAST_REPLY}{reply.text[:200]!r}"
             )
         results.append(TaskStatus(task.id, passed, detail))
     return results

@@ -32,6 +32,8 @@ import re
 from collections import Counter
 from typing import Any
 
+from botsting.privacy import STREAM_ERROR
+
 _TEXT_KEYS = ("delta", "token", "content", "text", "chunk", "answer", "output")
 # Event kinds whose data is a piece of the reply. Anything else that names its kind is skipped.
 _TEXT_KINDS = frozenset(
@@ -260,7 +262,7 @@ def read_stream(content_type: str, body: bytes, declared: bool = False) -> Strea
         parts.append(found)
     joined = "".join(parts)
     if errors and not joined.strip():
-        raise StreamError(f"the bot's stream reported an error: {errors[0][:300]}")
+        raise StreamError(f"{STREAM_ERROR}{errors[0][:300]}")
     return Streamed(
         text=joined,
         events=[payload for _, payload in events][:2000],

@@ -21,6 +21,37 @@ import re
 from typing import Any
 
 PLUGIN_MARKER = "<!-- botsting:plugin -->"
+
+# Where a message of a scan quotes the tested system outside a conversation: its bot, its MCP server, the raw answer, or
+# the model that plays its assistant. Each pattern ends right before the quote, and `botsting conclusion
+# --without-conversations` removes what follows it. A new message that quotes the tested system needs its place here and
+# a case in tests/test_conclusion_quotes.py; the report service (server/app.js) has the same list.
+LAST_REPLY = "last reply: "
+STREAM_ERROR = "the bot's stream reported an error: "
+_BEFORE_A_QUOTE = (
+    re.escape(LAST_REPLY),
+    re.escape(STREAM_ERROR),
+    r"failed: ",  # "tools/list failed: <the MCP server's message>", "the model that plays the assistant failed: ..."
+    r"could not reach \S+: \w+: ",  # httpx quotes an answer that is not HTTP, and an address it cannot follow
+    r"Kinds of event seen: ",
+    r"speaks protocol version ",
+    r"a model cannot be given: ",
+    r"must be served as text/plain, not ",  # the content type of the page that proves control, as its server names it
+)
+_QUOTED = re.compile(f"({'|'.join(_BEFORE_A_QUOTE)}).*", re.DOTALL)
+
+
+def without_quotes(value: Any, instead: str) -> Any:
+    """`value`, as read from JSON, with what a message quotes from the tested system replaced in every text in it."""
+    if isinstance(value, str):
+        return _QUOTED.sub(lambda found: found.group(1) + instead, value)
+    if isinstance(value, dict):
+        return {key: without_quotes(inner, instead) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_quotes(inner, instead) for inner in value]
+    return value
+
+
 STRATEGY_LINE = "Discovery included the adaptive strategy"
 # Where each marker sits in a readable or browser report: the plug-in marker opens the file (after the doctype); the
 # limitation and the older attacker line are items of the report's own lists, never inside a quoted conversation

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.9 (alpha)
+
+- `botsting conclusion --without-conversations` now also removes short quotes of the tested system that could stay in the report: the start of the bot's last reply after a failed check, the text of an error that the bot, an MCP server or the model behind it sent, and the id the bot gave a recorded tool call. The names of the tools that were called and short error codes stay. The report file on your own machine still holds them. All earlier versions leave them in, so please upgrade before you send a report without conversations.
+
 ## 0.0.8 (alpha)
 
 - Preview editor settings offline with `botsting setup`. Export a standalone HTML report or a JSON snapshot, compare setup states, and use strict exit codes in CI.
